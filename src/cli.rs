@@ -13,6 +13,7 @@ pub enum Mode {
     Json,
     InspectPid(u32),
     Bench { samples: usize },
+    Update,
 }
 
 #[derive(Debug)]
@@ -49,6 +50,7 @@ impl Cli {
                     emit(concat!("qtop ", env!("CARGO_PKG_VERSION")));
                     process::exit(0);
                 }
+                "update" | "upgrade" => cli.set_mode(Mode::Update)?,
                 "--dump" => cli.set_mode(Mode::Dump)?,
                 "--json" => cli.set_mode(Mode::Json)?,
                 "--bench" => {
@@ -137,7 +139,7 @@ impl Cli {
 
     fn set_mode(&mut self, mode: Mode) -> Result<(), String> {
         if self.mode != Mode::Tui && self.mode != mode {
-            return Err("choose one of --dump, --json, --inspect or --bench".into());
+            return Err("choose one of update, --dump, --json, --inspect or --bench".into());
         }
         self.mode = mode;
         Ok(())
@@ -150,6 +152,7 @@ fn print_help() {
 
 USAGE:
   qtop [OPTIONS]
+  qtop update            Install the latest release (or: qtop upgrade)
 
 OPTIONS:
   --dump                 Print a single human-readable snapshot of all metrics and exit
@@ -208,9 +211,18 @@ mod tests {
             "--bench nope",
             "--json --dump",
             "--inspect 1 --top 2",
+            "update --json",
+            "updat",
         ] {
             assert!(parse(args).is_err(), "{args}");
         }
         assert_eq!(parse("-f -chrome").unwrap().filter, "-chrome");
+    }
+
+    #[test]
+    fn update_and_upgrade_are_the_same() {
+        assert_eq!(parse("update").unwrap().mode, Mode::Update);
+        assert_eq!(parse("upgrade").unwrap().mode, Mode::Update);
+        assert_eq!(parse("--filter update").unwrap().mode, Mode::Tui);
     }
 }
