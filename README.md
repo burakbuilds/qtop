@@ -6,22 +6,17 @@ A system monitor for the terminal on macOS, Linux and Windows. Pick a tab, see w
 
 ## Install
 
-On macOS and Linux, pick the file for your machine and run it:
+On macOS and Linux:
 
 ```sh
-curl -L https://github.com/burakbuilds/qtop/releases/latest/download/qtop-macos-arm64.tar.gz | tar xz qtop
-./qtop
+curl -fsSL https://raw.githubusercontent.com/burakbuilds/qtop/main/install.sh | sh
 ```
 
-| System | File |
-| --- | --- |
-| macOS, Apple silicon | `qtop-macos-arm64.tar.gz` |
-| macOS, Intel | `qtop-macos-x64.tar.gz` |
-| Linux, x64 | `qtop-linux-x64.tar.gz` |
-| Linux, ARM64 | `qtop-linux-arm64.tar.gz` |
-| Windows, x64 | `qtop-windows-x64.zip` |
+Then run `qtop`. The script installs the latest release to `~/.local/bin` or `/usr/local/bin`, and tells you what to do if that folder is not on your `PATH`. Set `QTOP_INSTALL_DIR` to choose another folder. Run the same command again to update.
 
-All files are on the [releases page](https://github.com/burakbuilds/qtop/releases), with checksums in `SHA256SUMS`. Move `qtop` to a folder on your `PATH` to run it from anywhere. The macOS builds are not notarized, so macOS blocks them when they are downloaded with a browser. Downloading with `curl` avoids that.
+On Windows, download `qtop-windows-x64.zip` from the [releases page](https://github.com/burakbuilds/qtop/releases) and move `qtop.exe` to a folder on your `PATH`.
+
+The releases page has the macOS and Linux files too, with checksums in `SHA256SUMS`. The macOS builds are not notarized, so macOS blocks them when they are downloaded with a browser. The install script avoids that.
 
 With a recent stable Rust toolchain you can build it yourself:
 
