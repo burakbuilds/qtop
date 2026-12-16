@@ -63,6 +63,13 @@ struct Summary {
 fn describe(app: &App) -> Summary {
     let snap = &app.snapshot;
     match app.tab {
+        Tab::Cpu | Tab::Disk | Tab::Network if snap.meta.first => Summary {
+            number: String::new(),
+            label: "Measuring…".into(),
+            note: String::new(),
+            pct: None,
+            hot: false,
+        },
         Tab::Cpu => {
             let used = snap.cpu.total_pct.round().clamp(0., 100.);
             Summary {

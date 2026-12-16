@@ -4,6 +4,7 @@ use std::mem::{size_of, zeroed};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
@@ -30,9 +31,9 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::format::{derive_group_name, summarize_command};
 use crate::model::{
-    BatteryMetrics, CpuMetrics, DiskMetrics, HostInfo, MemoryMetrics, MemoryPressure, NetMetrics,
-    PortInfo, PortProto, ProcessDetail, ProcessInfo, ProcessState, SampleMeta,
-    Snapshot, ThermalState,
+    BatteryMetrics, CpuMetrics, DiskMetrics, Hardware, HostInfo, MemoryMetrics, MemoryPressure,
+    NetMetrics, PortInfo, PortProto, ProcessDetail, ProcessInfo, ProcessState, ProcessText,
+    SampleMeta, Snapshot,
 };
 use crate::platform::{
     NetCounter, PlatformBackend, ProcessAction, SampleOptions, net_metrics, share_of_machine,
@@ -42,10 +43,7 @@ use crate::platform::{
 struct CachedProcMeta {
     creation_100ns: u64,
     ppid: u32,
-    name: String,
-    group: String,
-    exe_path: String,
-    cmd_summary: String,
+    text: Arc<ProcessText>,
 }
 
 struct PrevProcCounters {
@@ -136,6 +134,7 @@ impl WindowsBackend {
             user_pct,
             sys_pct,
             idle_pct,
+            exited_pct: 0.0,
             load_avg: [0.0; 3],
             cores: Vec::new(),
             clusters: Vec::new(),
@@ -348,10 +347,14 @@ impl WindowsBackend {
                         CachedProcMeta {
                             creation_100ns,
                             ppid,
-                            name: raw_name,
-                            group,
-                            exe_path,
-                            cmd_summary,
+                            text: Arc::new(ProcessText {
+                                user: self.host_info.current_user.clone(),
+                                name: raw_name,
+                                group,
+                                cmdline: exe_path.clone(),
+                                exe_path,
+                                cmd_summary,
+                            }),
                         },
                     );
                 }
@@ -365,12 +368,7 @@ impl WindowsBackend {
                     restricted,
                     ppid: meta.ppid,
                     uid: 0,
-                    user: self.host_info.current_user.clone(),
-                    name: meta.name.clone(),
-                    group: meta.group.clone(),
-                    exe_path: meta.exe_path.clone(),
-                    cmdline: meta.exe_path.clone(),
-                    cmd_summary: meta.cmd_summary.clone(),
+                    text: meta.text.clone(),
                     state,
                     cpu_pct,
                     mem_bytes,
@@ -382,7 +380,7 @@ impl WindowsBackend {
                     start_time_secs: 0,
                     cpu_time_secs: cpu_100ns as f64 / 1e7,
                     ports,
-                    is_mine: !meta.exe_path.is_empty(),
+                    is_mine: !meta.text.exe_path.is_empty(),
                     owner: None,
                 });
 
@@ -420,7 +418,6 @@ impl PlatformBackend for WindowsBackend {
         let cpu = self.sample_cpu();
         let memory = self.sample_memory();
         let net = self.sample_net(dt);
-        let battery = read_windows_battery();
         let (mut processes, disk, total_threads, running_processes, self_rss_bytes, self_cpu_pct) =
             self.sample_processes(dt, scan_ports);
 
@@ -436,10 +433,7 @@ impl PlatformBackend for WindowsBackend {
             memory,
             disk,
             net,
-            gpu: None,
-            power: None,
-            thermal: ThermalState::Unknown,
-            battery,
+            hardware: Hardware::default(),
             processes,
             meta: SampleMeta {
                 sample_duration_us: t0.elapsed().as_micros() as u64,
@@ -451,7 +445,15 @@ impl PlatformBackend for WindowsBackend {
                 running_processes,
                 port_scan_fresh: scan_ports,
                 tick_index: tick,
+                first: tick == 0,
             },
+        }
+    }
+
+    fn hardware(&mut self) -> Hardware {
+        Hardware {
+            battery: read_windows_battery(),
+            ..Hardware::default()
         }
     }
 

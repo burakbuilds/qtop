@@ -7,16 +7,16 @@ use std::mem::{MaybeUninit, size_of};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::format::{
     derive_group_name, is_system_path, looks_like_version, summarize_command_argv,
 };
 use crate::model::{
-    BatteryMetrics, CoreCluster, CoreUsage, CpuMetrics, DiskMetrics, GpuMetrics, HostInfo,
+    CoreCluster, CoreUsage, CpuMetrics, DiskMetrics, GpuMetrics, Hardware, HostInfo,
     MemoryMetrics, MemoryPressure, NetMetrics, PortInfo, PortProto, PowerMetrics,
-    ProcessDetail, ProcessInfo, ProcessState, SampleMeta, Snapshot, ThermalState,
+    ProcessDetail, ProcessInfo, ProcessState, ProcessText, SampleMeta, Snapshot, ThermalState,
 };
 use crate::platform::{
     NetCounter, PlatformBackend, ProcessAction, SampleOptions, net_metrics, share_of_machine,
@@ -33,6 +33,7 @@ const PROC_PIDFDSOCKETINFO: c_int = 3;
 const PROC_PIDVNODEPATHINFO: c_int = 9;
 const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
 const KINFO_PROC_SIZE: usize = 648;
+const ZOMBIE: u32 = 5;
 const PROX_FDTYPE_SOCKET: u32 = 2;
 const RUSAGE_INFO_V4: c_int = 4;
 const SOCKINFO_IN: i32 = 1;
@@ -106,7 +107,6 @@ struct VmStatistics64 {
 }
 
 unsafe extern "C" {
-    fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
     fn proc_pidinfo(
         pid: c_int,
         flavor: c_int,
@@ -147,26 +147,24 @@ unsafe extern "C" {
     fn notify_cancel(token: c_int) -> u32;
 }
 
-struct CachedProcMeta {
+struct CachedProc {
     start_id: u64,
     exec_id: u32,
-    ppid: u32,
-    uid: u32,
-    user: String,
-    name: String,
-    group: String,
-    exe_path: String,
-    cmdline: String,
-    cmd_summary: String,
+    comm: [u8; 16],
+    text: Arc<ProcessText>,
     ports: Vec<PortInfo>,
     owner: Option<u32>,
+    threads: u32,
+    /// CPU time and bytes read and written, the last time they were readable.
+    usage: Option<[u64; 3]>,
+    seen_at: u64,
 }
 
-struct PrevProcCounters {
-    start_id: u64,
-    cpu_ns: u64,
-    disk_read: u64,
-    disk_write: u64,
+/// Takes about a tenth of a second to set up, so this waits until it is needed.
+struct Sensors {
+    thermal_token: Option<c_int>,
+    ioreport: Option<IoReportSampler>,
+    gpu_name: String,
 }
 
 pub struct MacosBackend {
@@ -181,21 +179,94 @@ pub struct MacosBackend {
     prev_disk_totals: Option<(u64, u64)>,
     prev_net_totals: HashMap<String, (u64, u64)>,
     prev_sample_time: Option<Instant>,
-    proc_meta: HashMap<u32, CachedProcMeta>,
-    proc_counters: HashMap<u32, PrevProcCounters>,
+    procs: HashMap<u32, CachedProc>,
     uid_cache: HashMap<u32, String>,
-    thermal_token: Option<c_int>,
-    ioreport: Option<IoReportSampler>,
-    gpu_name: String,
-    cached_gpu: Option<GpuMetrics>,
-    cached_power: Option<PowerMetrics>,
-    cached_battery: Option<BatteryMetrics>,
+    sensors: Option<Sensors>,
     tick_index: u64,
-    pid_buf: Vec<c_int>,
     fd_buf: Vec<u8>,
 }
 
-impl Drop for MacosBackend {
+impl Sensors {
+    fn new(cpu_brand: &str) -> Self {
+        let thermal_token = unsafe {
+            let key = CString::new("com.apple.system.thermalpressurelevel").unwrap();
+            let mut tok: c_int = 0;
+            if notify_register_check(key.as_ptr(), &mut tok) == 0 {
+                Some(tok)
+            } else {
+                None
+            }
+        };
+        Self {
+            thermal_token,
+            ioreport: IoReportSampler::try_new(),
+            gpu_name: detect_gpu_name().unwrap_or_else(|| cpu_brand.to_owned()),
+        }
+    }
+
+    fn gpu_and_power(&mut self) -> (Option<GpuMetrics>, Option<PowerMetrics>) {
+        let (ior_gpu_util, ior_power) = match self.ioreport.as_mut() {
+            Some(ior) => ior.sample(),
+            None => (None, None),
+        };
+
+        let gpu = if let Some(util) = ior_gpu_util {
+            Some(GpuMetrics {
+                name: self.gpu_name.clone(),
+                util_pct: util,
+                freq_mhz: None,
+                mem_used_bytes: None,
+                mem_total_bytes: None,
+                temp_c: None,
+                source: "IOReport",
+            })
+        } else {
+            read_iokit_gpu_util(&self.gpu_name)
+        };
+
+        let sys_watts = read_smart_battery_system_watts();
+        let power = match (ior_power, sys_watts) {
+            (Some(mut p), Some(sw)) => {
+                if p.total_watts.is_none() {
+                    p.total_watts = Some(sw);
+                    p.source = "SmartBattery+IOReport";
+                }
+                Some(p)
+            }
+            (Some(p), None) => Some(p),
+            (None, Some(sw)) => Some(PowerMetrics {
+                cpu_watts: None,
+                gpu_watts: None,
+                ane_watts: None,
+                dram_watts: None,
+                total_watts: Some(sw),
+                source: "SmartBattery",
+            }),
+            (None, None) => None,
+        };
+
+        (gpu, power)
+    }
+
+    fn thermal(&self) -> ThermalState {
+        let Some(tok) = self.thermal_token else {
+            return ThermalState::Unknown;
+        };
+        let mut state: u64 = 0;
+        let rc = unsafe { notify_get_state(tok, &mut state) };
+        if rc != 0 {
+            return ThermalState::Unknown;
+        }
+        match state {
+            0 => ThermalState::Nominal,
+            1 => ThermalState::Fair,
+            2 => ThermalState::Serious,
+            _ => ThermalState::Critical,
+        }
+    }
+}
+
+impl Drop for Sensors {
     fn drop(&mut self) {
         if let Some(tok) = self.thermal_token {
             unsafe { notify_cancel(tok) };
@@ -224,19 +295,6 @@ impl MacosBackend {
 
         let perf_clusters = detect_perf_clusters(logical_cores);
 
-        let thermal_token = unsafe {
-            let key = CString::new("com.apple.system.thermalpressurelevel").unwrap();
-            let mut tok: c_int = 0;
-            if notify_register_check(key.as_ptr(), &mut tok) == 0 {
-                Some(tok)
-            } else {
-                None
-            }
-        };
-
-        let ioreport = IoReportSampler::try_new();
-        let gpu_name = detect_gpu_name().unwrap_or_else(|| cpu_brand.clone());
-
         let host_info = HostInfo {
             hostname,
             os_name: "macOS".to_string(),
@@ -260,17 +318,10 @@ impl MacosBackend {
             prev_disk_totals: None,
             prev_net_totals: HashMap::new(),
             prev_sample_time: None,
-            proc_meta: HashMap::new(),
-            proc_counters: HashMap::new(),
+            procs: HashMap::new(),
             uid_cache,
-            thermal_token,
-            ioreport,
-            gpu_name,
-            cached_gpu: None,
-            cached_power: None,
-            cached_battery: None,
+            sensors: None,
             tick_index: 0,
-            pid_buf: vec![0; 1024],
             fd_buf: vec![0u8; 8 * 512],
         }
     }
@@ -398,6 +449,7 @@ impl MacosBackend {
             user_pct,
             sys_pct,
             idle_pct,
+            exited_pct: 0.0,
             load_avg: load,
             cores,
             clusters,
@@ -479,329 +531,165 @@ impl MacosBackend {
         net_metrics(read_net_interfaces(), &mut self.prev_net_totals, dt)
     }
 
-    fn sample_gpu_and_power(&mut self) -> (Option<GpuMetrics>, Option<PowerMetrics>) {
-        let (ior_gpu_util, ior_power) = match self.ioreport.as_mut() {
-            Some(ior) => ior.sample(),
-            None => (None, None),
-        };
-
-        let gpu = if let Some(util) = ior_gpu_util {
-            Some(GpuMetrics {
-                name: self.gpu_name.clone(),
-                util_pct: util,
-                freq_mhz: None,
-                mem_used_bytes: None,
-                mem_total_bytes: None,
-                temp_c: None,
-                source: "IOReport",
-            })
-        } else {
-            read_iokit_gpu_util(&self.gpu_name)
-        };
-
-        let sys_watts = read_smart_battery_system_watts();
-        let power = match (ior_power, sys_watts) {
-            (Some(mut p), Some(sw)) => {
-                if p.total_watts.is_none() {
-                    p.total_watts = Some(sw);
-                    p.source = "SmartBattery+IOReport";
-                }
-                Some(p)
-            }
-            (Some(p), None) => Some(p),
-            (None, Some(sw)) => Some(PowerMetrics {
-                cpu_watts: None,
-                gpu_watts: None,
-                ane_watts: None,
-                dram_watts: None,
-                total_watts: Some(sw),
-                source: "SmartBattery",
-            }),
-            (None, None) => None,
-        };
-
-        (gpu, power)
-    }
-
-    fn sample_thermal(&self) -> ThermalState {
-        let Some(tok) = self.thermal_token else {
-            return ThermalState::Unknown;
-        };
-        let mut state: u64 = 0;
-        let rc = unsafe { notify_get_state(tok, &mut state) };
-        if rc != 0 {
-            return ThermalState::Unknown;
-        }
-        match state {
-            0 => ThermalState::Nominal,
-            1 => ThermalState::Fair,
-            2 => ThermalState::Serious,
-            _ => ThermalState::Critical,
-        }
-    }
-
-    fn sample_processes(
-        &mut self,
-        dt: f64,
-        scan_ports: bool,
-    ) -> (Vec<ProcessInfo>, u32, usize, u64, f32) {
-        let count_bytes = unsafe { proc_listallpids(null_mut(), 0) };
-        if count_bytes <= 0 {
-            return (Vec::new(), 0, 0, 0, 0.0);
-        }
-        let needed = (count_bytes as usize) + 128;
-        if self.pid_buf.len() < needed {
-            self.pid_buf.resize(needed, 0);
-        }
-        let actual = unsafe {
-            proc_listallpids(
-                self.pid_buf.as_mut_ptr().cast(),
-                (self.pid_buf.len() * size_of::<c_int>()) as c_int,
-            )
-        };
-        if actual <= 0 {
-            return (Vec::new(), 0, 0, 0, 0.0);
-        }
-
-        let pid_count = (actual as usize).min(self.pid_buf.len());
-        let mut processes = Vec::with_capacity(pid_count);
-        let mut next_counters = HashMap::with_capacity(pid_count);
-        let mut seen_pids = HashMap::with_capacity(pid_count);
+    /// `full` also refreshes what rarely changes: ports, thread counts and programs
+    /// replaced by another one of the same name.
+    fn sample_processes(&mut self, dt: f64, full: bool) -> (Vec<ProcessInfo>, u32, usize, u64, f32) {
+        let listed = read_kern_procs();
+        let mut processes = Vec::with_capacity(listed.len() / KINFO_PROC_SIZE);
         let mut total_threads: u32 = 0;
         let mut running_count: usize = 0;
         let mut self_rss: u64 = 0;
         let mut self_cpu: f32 = 0.0;
-        let mut basics: Option<HashMap<u32, KernProc>> = None;
+        let mut usage = [0u8; 296];
 
-        let mut task_buf = [0u8; 232];
-        let mut rusage_buf = [0u8; 296];
-
-        for i in 0..pid_count {
-            let pid_raw = self.pid_buf[i];
+        for (pid, proc) in listed.chunks_exact(KINFO_PROC_SIZE).map(KernProc::parse) {
+            let pid_raw = pid as c_int;
             if pid_raw <= 0 {
                 continue;
             }
-            let pid = pid_raw as u32;
-            seen_pids.insert(pid, ());
+            let start_id = start_id(proc.start_secs, proc.start_micros);
 
-            let ret = unsafe {
-                proc_pidinfo(
-                    pid_raw,
-                    PROC_PIDTASKALLINFO,
-                    0,
-                    task_buf.as_mut_ptr().cast(),
-                    task_buf.len() as c_int,
-                )
-            };
             // Without elevated access, macOS only describes our own live processes in
             // full. Everything else still has an identity, just no resource usage.
-            let restricted = ret != task_buf.len() as c_int;
-            if restricted {
-                let Some(basic) = basics.get_or_insert_with(read_kern_procs).remove(&pid) else {
-                    continue; // Exited since the PID list was read.
-                };
-                basic.write_to(&mut task_buf);
-            }
-
-            // Verified offsets from Darwin SDK headers:
-            // proc_bsdinfo @ 0: status @ 4 (u32), ppid @ 16 (u32), uid @ 20 (u32), comm @ 48 ([u8;16]), name @ 64 ([u8;32]), start_tvsec @ 120 (u64), start_tvusec @ 128 (u64)
-            // proc_taskinfo @ 136: rss @ 136+8 (u64), utime @ 136+16 (u64), stime @ 136+24 (u64), threadnum @ 136+84 (i32)
-            let pbi_status = read_u32_le(&task_buf, 4);
-            let ppid = read_u32_le(&task_buf, 16);
-            let uid = read_u32_le(&task_buf, 20);
-            let start_time_secs = read_u64_le(&task_buf, 120);
-            let start_id = start_id(start_time_secs, read_u64_le(&task_buf, 128));
-            let rss_bytes = read_u64_le(&task_buf, 136 + 8);
-            let pt_user_ticks = read_u64_le(&task_buf, 136 + 16);
-            let pt_sys_ticks = read_u64_le(&task_buf, 136 + 24);
-            let threads = read_i32_le(&task_buf, 136 + 84).max(0) as u32;
-
-            total_threads = total_threads.saturating_add(threads);
-
-            let can_rusage = !restricted && (self.my_uid == 0 || uid == self.my_uid);
-            let rusage_ok = can_rusage
+            let readable = proc.status != ZOMBIE && (self.my_uid == 0 || proc.uid == self.my_uid);
+            let restricted = !(readable
                 && unsafe {
-                    proc_pid_rusage(pid_raw, RUSAGE_INFO_V4, rusage_buf.as_mut_ptr().cast()) == 0
-                };
+                    proc_pid_rusage(pid_raw, RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) == 0
+                });
+            if restricted {
+                usage.fill(0);
+            }
+            // rusage_info_v4: user @ 16, system @ 24, resident @ 64, footprint @ 72,
+            // disk read @ 144, disk written @ 152 (all u64)
+            let field = |at| read_u64_le(&usage, at);
+            let cpu_ns = self.ticks_to_ns(field(16).saturating_add(field(24)));
+            let (rss_bytes, footprint) = (field(64), field(72));
+            let (disk_read, disk_write) = (field(144), field(152));
+            let mem_bytes = if footprint > 0 { footprint } else { rss_bytes };
 
-            let (mem_bytes, mem_is_footprint, cpu_ticks, disk_r_tot, disk_w_tot) = if rusage_ok {
-                let ru_user = read_u64_le(&rusage_buf, 16);
-                let ru_sys = read_u64_le(&rusage_buf, 24);
-                let phys_fp = read_u64_le(&rusage_buf, 72);
-                let dr = read_u64_le(&rusage_buf, 144);
-                let dw = read_u64_le(&rusage_buf, 152);
-                let mem = if phys_fp > 0 { phys_fp } else { rss_bytes };
-                (mem, phys_fp > 0, ru_user.saturating_add(ru_sys), dr, dw)
-            } else {
-                (rss_bytes, false, pt_user_ticks.saturating_add(pt_sys_ticks), 0, 0)
+            let known = self.procs.remove(&pid).filter(|p| p.start_id == start_id);
+            let (cpu_pct, disk_read_bps, disk_write_bps) = match known.as_ref().and_then(|p| p.usage) {
+                Some([cpu, read, written]) if dt > 0.001 && !restricted => (
+                    (cpu_ns.saturating_sub(cpu) as f64 / (dt * 1e9) * 100.0) as f32,
+                    disk_read.saturating_sub(read) as f64 / dt,
+                    disk_write.saturating_sub(written) as f64 / dt,
+                ),
+                _ => (0.0, 0.0, 0.0),
             };
 
-            let cpu_ns = self.ticks_to_ns(cpu_ticks);
-
-            let (cpu_pct, disk_read_bps, disk_write_bps) =
-                if let Some(prev) = self.proc_counters.get(&pid) {
-                    if prev.start_id == start_id && dt > 0.001 {
-                        let d_cpu = cpu_ns.saturating_sub(prev.cpu_ns) as f64;
-                        let pct = ((d_cpu / (dt * 1e9)) * 100.0) as f32;
-                        let dr_bps = disk_r_tot.saturating_sub(prev.disk_read) as f64 / dt;
-                        let dw_bps = disk_w_tot.saturating_sub(prev.disk_write) as f64 / dt;
-                        (pct, dr_bps, dw_bps)
-                    } else {
-                        (0.0, 0.0, 0.0)
-                    }
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
-
-            next_counters.insert(
-                pid,
-                PrevProcCounters {
-                    start_id,
-                    cpu_ns,
-                    disk_read: disk_r_tot,
-                    disk_write: disk_w_tot,
-                },
-            );
-
-            let state = match pbi_status {
+            let state = match proc.status {
                 1 => ProcessState::Idle,
                 // macOS marks nearly every live process runnable, so CPU use decides.
                 2 if restricted => ProcessState::Unknown,
-                2 => {
-                    if cpu_pct >= 0.5 {
-                        ProcessState::Running
-                    } else {
-                        ProcessState::Sleeping
-                    }
-                }
-                3 => ProcessState::Sleeping,
+                2 if cpu_pct >= 0.5 => ProcessState::Running,
+                2 | 3 => ProcessState::Sleeping,
                 4 => ProcessState::Stopped,
-                5 => ProcessState::Zombie,
+                ZOMBIE => ProcessState::Zombie,
                 _ => ProcessState::Unknown,
             };
             if state == ProcessState::Running {
                 running_count += 1;
             }
-
             if pid == self.self_pid {
                 self_rss = mem_bytes;
                 self_cpu = cpu_pct;
             }
 
-            let exec_id = read_exec_id(pid_raw);
-            let cache_hit = self
-                .proc_meta
-                .get(&pid)
-                .is_some_and(|m| m.start_id == start_id && m.exec_id == exec_id);
-            let scan_ports = scan_ports && !restricted;
-
-            if !cache_hit {
-                // A process that replaced its program keeps its open sockets.
-                let known_ports = self
-                    .proc_meta
-                    .remove(&pid)
-                    .filter(|m| m.start_id == start_id)
-                    .map(|m| m.ports)
-                    .unwrap_or_default();
-                let pbi_name = read_cstr_slice(&task_buf[64..96]);
-                let pbi_comm = read_cstr_slice(&task_buf[48..64]);
-                let exe_path = read_proc_pidpath(pid_raw);
-                let argv = read_proc_argv(pid_raw).unwrap_or_default();
-                let mut name = if !pbi_name.is_empty() {
-                    pbi_name
-                } else if !pbi_comm.is_empty() {
-                    pbi_comm
-                } else {
-                    exe_path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("unknown")
-                        .to_string()
-                };
-                if looks_like_version(&name)
-                    && let Some(a0) = argv.first() {
-                        let base = a0.rsplit('/').next().unwrap_or(a0).trim();
-                        if !base.is_empty() && !looks_like_version(base) {
-                            name = base.to_string();
-                        }
-                    }
-                let cmdline = if argv.is_empty() {
-                    exe_path.clone()
-                } else {
-                    argv.join(" ")
-                };
-                let group = derive_group_name(&name, &exe_path);
-                let launched = ppid == 1 && uid == self.my_uid;
-                let (owner, group) = launched
-                    .then(|| read_owner(pid_raw, &exe_path, &group))
-                    .flatten()
-                    .map_or((None, group), |(pid, app)| (Some(pid), app));
-                let cmd_summary = summarize_command_argv(&name, &exe_path, &argv);
-                let user = lookup_uid(uid, &mut self.uid_cache);
-                let ports = if scan_ports {
-                    scan_proc_ports(pid_raw, &mut self.fd_buf)
-                } else {
-                    known_ports
-                };
-
-                self.proc_meta.insert(
-                    pid,
-                    CachedProcMeta {
-                        start_id,
-                        exec_id,
-                        ppid,
-                        uid,
-                        user,
-                        name,
-                        group,
-                        exe_path,
-                        cmdline,
-                        cmd_summary,
-                        ports,
-                        owner,
-                    },
-                );
-            } else if scan_ports {
-                let ports = scan_proc_ports(pid_raw, &mut self.fd_buf);
-                if let Some(meta) = self.proc_meta.get_mut(&pid) {
-                    meta.ports = ports;
-                    meta.ppid = ppid;
+            let exec_id = match &known {
+                Some(p) if !full && p.comm == proc.comm => p.exec_id,
+                _ => read_exec_id(pid_raw),
+            };
+            let (mut cached, fresh) = match known {
+                Some(p) if p.exec_id == exec_id => (p, false),
+                old => {
+                    let mut new = self.describe(pid_raw, &proc);
+                    // A process that replaced its program keeps its open sockets.
+                    new.ports = old.map(|p| p.ports).unwrap_or_default();
+                    (new, true)
                 }
+            };
+            if (full || fresh) && !restricted {
+                cached.threads = read_task_info(pid_raw).map_or(0, |info| read_u32_le(&info, 136 + 84));
             }
+            if full && !restricted {
+                cached.ports = scan_proc_ports(pid_raw, &mut self.fd_buf);
+            }
+            cached.exec_id = exec_id;
+            cached.comm = proc.comm;
+            cached.usage = (!restricted).then_some([cpu_ns, disk_read, disk_write]);
+            cached.seen_at = self.tick_index;
+            total_threads = total_threads.saturating_add(cached.threads);
 
-            let meta = &self.proc_meta[&pid];
             processes.push(ProcessInfo {
                 pid,
                 start_id,
                 restricted,
-                ppid: meta.ppid,
-                uid: meta.uid,
-                user: meta.user.clone(),
-                name: meta.name.clone(),
-                group: meta.group.clone(),
-                exe_path: meta.exe_path.clone(),
-                cmdline: meta.cmdline.clone(),
-                cmd_summary: meta.cmd_summary.clone(),
+                ppid: proc.ppid,
+                uid: proc.uid,
+                text: cached.text.clone(),
                 state,
                 cpu_pct,
                 mem_bytes,
-                mem_is_footprint,
+                mem_is_footprint: footprint > 0,
                 rss_bytes,
                 disk_read_bps,
                 disk_write_bps,
-                threads,
-                start_time_secs,
+                threads: cached.threads,
+                start_time_secs: proc.start_secs,
                 cpu_time_secs: cpu_ns as f64 / 1e9,
-                ports: meta.ports.clone(),
-                is_mine: uid == self.my_uid,
-                owner: meta.owner,
+                ports: cached.ports.clone(),
+                is_mine: proc.uid == self.my_uid,
+                owner: cached.owner,
             });
+            self.procs.insert(pid, cached);
         }
-
-        self.proc_meta.retain(|pid, _| seen_pids.contains_key(pid));
-        self.proc_counters = next_counters;
+        self.procs.retain(|_, p| p.seen_at == self.tick_index);
 
         (processes, total_threads, running_count, self_rss, self_cpu)
+    }
+
+    fn describe(&mut self, pid: c_int, proc: &KernProc) -> CachedProc {
+        let exe_path = read_proc_pidpath(pid);
+        let argv = read_proc_argv(pid).unwrap_or_default();
+        let last = |path: &str| path.rsplit('/').next().unwrap_or_default().trim().to_owned();
+        // proc_bsdinfo has a longer name @ 64 ([u8; 32]), but not for other users' processes.
+        let long_name = read_task_info(pid).map(|info| read_cstr_slice(&info[64..96]));
+        let mut name = [long_name.unwrap_or_default(), read_cstr_slice(&proc.comm), last(&exe_path)]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+        if looks_like_version(&name)
+            && let Some(base) = argv.first().map(|a| last(a))
+            && !base.is_empty()
+            && !looks_like_version(&base)
+        {
+            name = base;
+        }
+        let cmdline = if argv.is_empty() { exe_path.clone() } else { argv.join(" ") };
+        let group = derive_group_name(&name, &exe_path);
+        let launched = proc.ppid == 1 && proc.uid == self.my_uid;
+        let (owner, group) = launched
+            .then(|| read_owner(pid, &exe_path, &group))
+            .flatten()
+            .map_or((None, group), |(pid, app)| (Some(pid), app));
+        CachedProc {
+            start_id: start_id(proc.start_secs, proc.start_micros),
+            exec_id: 0,
+            comm: proc.comm,
+            text: Arc::new(ProcessText {
+                user: lookup_uid(proc.uid, &mut self.uid_cache),
+                cmd_summary: summarize_command_argv(&name, &exe_path, &argv),
+                name,
+                group,
+                exe_path,
+                cmdline,
+            }),
+            ports: Vec::new(),
+            owner,
+            threads: 0,
+            usage: None,
+            seen_at: 0,
+        }
     }
 }
 
@@ -821,22 +709,6 @@ impl PlatformBackend for MacosBackend {
         let memory = self.sample_memory();
         let disk = self.sample_disk(dt);
         let net = self.sample_net(dt);
-        let (gpu, power) = if self.tick_index <= 1 || self.tick_index.is_multiple_of(2) {
-            let gp = self.sample_gpu_and_power();
-            self.cached_gpu = gp.0.clone();
-            self.cached_power = gp.1.clone();
-            gp
-        } else {
-            (self.cached_gpu.clone(), self.cached_power.clone())
-        };
-        let thermal = self.sample_thermal();
-        let battery = if self.tick_index == 0 || self.tick_index.is_multiple_of(5) {
-            let b = read_iokit_battery();
-            self.cached_battery = b.clone();
-            b
-        } else {
-            self.cached_battery.clone()
-        };
         let (mut processes, total_threads, running_processes, self_rss_bytes, self_cpu_pct) =
             self.sample_processes(dt, scan_ports);
 
@@ -853,10 +725,7 @@ impl PlatformBackend for MacosBackend {
             memory,
             disk,
             net,
-            gpu,
-            power,
-            thermal,
-            battery,
+            hardware: Hardware::default(),
             processes,
             meta: SampleMeta {
                 sample_duration_us,
@@ -868,7 +737,20 @@ impl PlatformBackend for MacosBackend {
                 running_processes,
                 port_scan_fresh: scan_ports,
                 tick_index: tick,
+                first: tick == 0,
             },
+        }
+    }
+
+    fn hardware(&mut self) -> Hardware {
+        let cpu_brand = &self.host_info.cpu_brand;
+        let sensors = self.sensors.get_or_insert_with(|| Sensors::new(cpu_brand));
+        let (gpu, power) = sensors.gpu_and_power();
+        Hardware {
+            gpu,
+            power,
+            thermal: sensors.thermal(),
+            battery: read_iokit_battery(),
         }
     }
 
@@ -1307,17 +1189,6 @@ impl KernProc {
         };
         (read_u32_le(entry, 40), this)
     }
-
-    /// Lay the fields out as PROC_PIDTASKALLINFO would, with all usage zeroed.
-    fn write_to(&self, task_buf: &mut [u8; 232]) {
-        task_buf.fill(0);
-        task_buf[4..8].copy_from_slice(&self.status.to_le_bytes());
-        task_buf[16..20].copy_from_slice(&self.ppid.to_le_bytes());
-        task_buf[20..24].copy_from_slice(&self.uid.to_le_bytes());
-        task_buf[48..64].copy_from_slice(&self.comm);
-        task_buf[120..128].copy_from_slice(&self.start_secs.to_le_bytes());
-        task_buf[128..136].copy_from_slice(&self.start_micros.to_le_bytes());
-    }
 }
 
 fn sysctl_bytes(mib: &mut [c_int]) -> Option<Vec<u8>> {
@@ -1339,12 +1210,17 @@ fn sysctl_bytes(mib: &mut [c_int]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn read_kern_procs() -> HashMap<u32, KernProc> {
-    sysctl_bytes(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL])
-        .unwrap_or_default()
-        .chunks_exact(KINFO_PROC_SIZE)
-        .map(KernProc::parse)
-        .collect()
+/// An array of kinfo_proc, one for each process on the system.
+fn read_kern_procs() -> Vec<u8> {
+    sysctl_bytes(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL]).unwrap_or_default()
+}
+
+/// proc_taskallinfo: proc_bsdinfo @ 0, then proc_taskinfo @ 136 with threadnum @ 84 (i32)
+fn read_task_info(pid: c_int) -> Option<[u8; 232]> {
+    let mut buf = [0u8; 232];
+    let size = buf.len() as c_int;
+    let n = unsafe { proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, buf.as_mut_ptr().cast(), size) };
+    (n == size).then_some(buf)
 }
 
 fn read_start_id(pid: u32) -> Option<u64> {

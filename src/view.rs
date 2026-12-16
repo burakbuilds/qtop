@@ -264,7 +264,8 @@ pub fn app_rows(snap: &Snapshot, matches: impl Fn(&ProcessInfo) -> bool) -> Vec<
     for (_, row) in &mut rows {
         if row.system && row.mem.is_none() {
             let seen = row.cpu.unwrap_or(0.0);
-            row.cpu = Some((snap.cpu.total_pct - others_cpu).max(seen));
+            let used = snap.cpu.total_pct - snap.cpu.exited_pct;
+            row.cpu = Some((used - others_cpu).max(seen));
         }
     }
     rows.into_iter()
@@ -423,7 +424,15 @@ fn build_tree(procs: Vec<&ProcessInfo>, sort_key: SortKey, sort_desc: bool) -> V
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::model::{CpuMetrics, NetInterface, ProcessState};
+    use crate::model::{CpuMetrics, NetInterface, ProcessState, ProcessText};
+    use std::ops::DerefMut;
+    use std::sync::Arc;
+
+    impl DerefMut for ProcessInfo {
+        fn deref_mut(&mut self) -> &mut ProcessText {
+            Arc::make_mut(&mut self.text)
+        }
+    }
 
     pub fn mk(pid: u32, ppid: u32, group: &str, cpu: f32, mem: u64) -> ProcessInfo {
         ProcessInfo {
@@ -432,12 +441,14 @@ pub mod tests {
             restricted: false,
             ppid,
             uid: 501,
-            user: "alice".into(),
-            name: group.into(),
-            group: group.into(),
-            exe_path: String::new(),
-            cmdline: group.into(),
-            cmd_summary: group.into(),
+            text: Arc::new(ProcessText {
+                user: "alice".into(),
+                name: group.into(),
+                group: group.into(),
+                exe_path: String::new(),
+                cmdline: group.into(),
+                cmd_summary: group.into(),
+            }),
             state: ProcessState::Sleeping,
             cpu_pct: cpu,
             mem_bytes: mem,
@@ -465,10 +476,7 @@ pub mod tests {
             memory: Default::default(),
             disk: Default::default(),
             net: Default::default(),
-            gpu: None,
-            power: None,
-            thermal: Default::default(),
-            battery: None,
+            hardware: Default::default(),
             processes,
             meta: Default::default(),
         }

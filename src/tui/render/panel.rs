@@ -107,12 +107,12 @@ fn recent(s: &mut Screen, app: &App, row: &Row, area: Area) {
             ("Memory", value, fmt_size(peak as f64), (peak * 1.25).min(total))
         }
         (Tab::Disk, _) => {
-            let value = row.disk.map_or("–".into(), |v| rate(v as f32));
+            let value = app.measured(row.disk).map_or("–".into(), |v| rate(v as f32));
             ("Disk", value, rate(peak), peak.max(10_240.))
         }
         _ => {
             let ceiling = [10., 25., 50.].into_iter().find(|c| peak <= *c);
-            let value = row.cpu.map_or("–".into(), fmt_share);
+            let value = app.measured(row.cpu).map_or("–".into(), fmt_share);
             ("CPU", value, fmt_share(peak), ceiling.unwrap_or(100.))
         }
     };
@@ -125,7 +125,7 @@ fn recent(s: &mut Screen, app: &App, row: &Row, area: Area) {
         _ => format!("last {}m", secs.div_ceil(60)),
     };
     let note = format!("peak {top} · {span}");
-    if end + 2 + text_width(&note) <= area.x + area.w {
+    if !shown.is_empty() && end + 2 + text_width(&note) <= area.x + area.w {
         s.put_right(area.x + area.w, area.y, &note, text(MUTED, PANEL));
     }
     let plot = Area {
@@ -175,18 +175,19 @@ fn facts(app: &App, row: &Row, w: usize) -> Vec<(String, String)> {
         return out;
     }
     let hidden = || match cfg!(windows) {
+        _ if app.snapshot.meta.first => "–".to_owned(),
         true => "needs administrator rights".to_owned(),
         false => "needs sudo to see".to_owned(),
     };
     if !matches!(app.tab, Tab::Cpu | Tab::Ports) {
-        add("CPU", row.cpu.map_or_else(hidden, fmt_share));
+        add("CPU", app.measured(row.cpu).map_or_else(hidden, fmt_share));
     }
     if app.tab != Tab::Memory {
         let size = row.mem.map(|v| fmt_size(v as f64));
         add("Memory", size.unwrap_or_else(hidden));
     }
     if app.tab != Tab::Disk {
-        let rate = row.disk.map(|v| match v {
+        let rate = app.measured(row.disk).map(|v| match v {
             v if v < 1024. => "quiet".to_owned(),
             v => format!("{}/s", fmt_size(v)),
         });

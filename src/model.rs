@@ -1,3 +1,5 @@
+use std::ops::Deref;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
@@ -8,12 +10,18 @@ pub struct Snapshot {
     pub memory: MemoryMetrics,
     pub disk: DiskMetrics,
     pub net: NetMetrics,
+    pub hardware: Hardware,
+    pub processes: Vec<ProcessInfo>,
+    pub meta: SampleMeta,
+}
+
+/// Slow to read and rarely shown, so it is not part of every sample.
+#[derive(Debug, Clone, Default)]
+pub struct Hardware {
     pub gpu: Option<GpuMetrics>,
     pub power: Option<PowerMetrics>,
     pub thermal: ThermalState,
     pub battery: Option<BatteryMetrics>,
-    pub processes: Vec<ProcessInfo>,
-    pub meta: SampleMeta,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -34,6 +42,8 @@ pub struct CpuMetrics {
     pub user_pct: f32,
     pub sys_pct: f32,
     pub idle_pct: f32,
+    /// Part of the total that was used by processes that have exited since.
+    pub exited_pct: f32,
     pub load_avg: [f64; 3],
     pub cores: Vec<CoreUsage>,
     pub clusters: Vec<CoreCluster>,
@@ -242,12 +252,7 @@ pub struct ProcessInfo {
     pub restricted: bool,
     pub ppid: u32,
     pub uid: u32,
-    pub user: String,
-    pub name: String,
-    pub group: String,
-    pub exe_path: String,
-    pub cmdline: String,
-    pub cmd_summary: String,
+    pub text: Arc<ProcessText>,
     pub state: ProcessState,
     /// Share of the whole machine, from 0 to 100.
     pub cpu_pct: f32,
@@ -263,6 +268,25 @@ pub struct ProcessInfo {
     pub is_mine: bool,
     /// The app this OS helper works for, such as the one showing a web page.
     pub owner: Option<u32>,
+}
+
+/// Rarely changes, so all samples of a process share it.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessText {
+    pub user: String,
+    pub name: String,
+    pub group: String,
+    pub exe_path: String,
+    pub cmdline: String,
+    pub cmd_summary: String,
+}
+
+impl Deref for ProcessInfo {
+    type Target = ProcessText;
+
+    fn deref(&self) -> &ProcessText {
+        &self.text
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -304,4 +328,6 @@ pub struct SampleMeta {
     pub running_processes: usize,
     pub port_scan_fresh: bool,
     pub tick_index: u64,
+    /// Rates compare two samples, so in the first one they are all zero.
+    pub first: bool,
 }

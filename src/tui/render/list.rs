@@ -126,7 +126,7 @@ pub(super) fn draw(s: &mut Screen, app: &App, area: Area) {
             let value = match (second, &row.pids[..]) {
                 ("PID", [pid]) => pid.to_string(),
                 ("Memory", _) => size(row.mem.map(|v| v as f64)),
-                _ => row.cpu.map_or(UNKNOWN.into(), fmt_share),
+                _ => app.measured(row.cpu).map_or(UNKNOWN.into(), fmt_share),
             };
             s.put_right(right, y, &value, quiet);
         }
@@ -149,10 +149,14 @@ fn reading(app: &App, row: &Row, busiest: f64, value_w: usize) -> (String, Optio
             (size(row.mem.map(|v| v as f64)), share)
         }
         Tab::Disk => {
-            let rate = row.disk.map_or(UNKNOWN.into(), |v| format!("{}/s", fmt_size(v)));
-            (rate, row.disk.map(|v| (v / busiest * 100.) as f32))
+            let disk = app.measured(row.disk);
+            let rate = disk.map_or(UNKNOWN.into(), |v| format!("{}/s", fmt_size(v)));
+            (rate, disk.map(|v| (v / busiest * 100.) as f32))
         }
         Tab::Ports => (list_ports(&row.ports, value_w), None),
-        _ => (row.cpu.map_or(UNKNOWN.into(), fmt_share), row.cpu),
+        _ => {
+            let cpu = app.measured(row.cpu);
+            (cpu.map_or(UNKNOWN.into(), fmt_share), cpu)
+        }
     }
 }
