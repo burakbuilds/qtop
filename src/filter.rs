@@ -185,7 +185,8 @@ fn match_term(term: &FilterTerm, p: &ProcessInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{PortInfo, PortProto, ProcessState};
+    use crate::model::{PortInfo, PortProto, ProcessState, ProcessText};
+    use std::sync::Arc;
 
     fn sample_proc() -> ProcessInfo {
         ProcessInfo {
@@ -194,12 +195,14 @@ mod tests {
             restricted: false,
             ppid: 1,
             uid: 501,
-            user: "alice".to_string(),
-            name: "node".to_string(),
-            group: "node".to_string(),
-            exe_path: "/opt/homebrew/bin/node".to_string(),
-            cmdline: "node next dev -p 3000".to_string(),
-            cmd_summary: "node next dev".to_string(),
+            text: Arc::new(ProcessText {
+                user: "alice".to_string(),
+                name: "node".to_string(),
+                group: "node".to_string(),
+                exe_path: "/opt/homebrew/bin/node".to_string(),
+                cmdline: "node next dev -p 3000".to_string(),
+                cmd_summary: "node next dev".to_string(),
+            }),
             state: ProcessState::Running,
             cpu_pct: 14.5,
             mem_bytes: 600 * 1024 * 1024,

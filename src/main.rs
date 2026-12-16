@@ -55,13 +55,13 @@ fn main() {
             }
         }
         Mode::Dump | Mode::Json => {
-            let _ = backend.sample(SampleOptions {
-                force_port_scan: false,
-            });
+            backend.hardware();
+            backend.sample(SampleOptions::default());
             thread::sleep(Duration::from_millis(350));
             let mut snap = backend.sample(SampleOptions {
                 force_port_scan: true,
             });
+            snap.hardware = backend.hardware();
             let query = FilterQuery::parse(&cli.filter);
             snap.processes.retain(|p| query.matches(p));
             snap.processes

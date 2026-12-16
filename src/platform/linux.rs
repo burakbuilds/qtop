@@ -5,13 +5,14 @@ use std::io::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use crate::format::{derive_group_name, summarize_command};
 use crate::model::{
-    BatteryMetrics, CoreUsage, CpuMetrics, DiskMetrics, GpuMetrics, HostInfo, MemoryMetrics,
-    MemoryPressure, NetMetrics, PortInfo, PortProto, PowerMetrics, ProcessDetail,
-    ProcessInfo, ProcessState, SampleMeta, Snapshot, ThermalState,
+    BatteryMetrics, CoreUsage, CpuMetrics, DiskMetrics, GpuMetrics, Hardware, HostInfo,
+    MemoryMetrics, MemoryPressure, NetMetrics, PortInfo, PortProto, PowerMetrics, ProcessDetail,
+    ProcessInfo, ProcessState, ProcessText, SampleMeta, Snapshot, ThermalState,
 };
 use crate::platform::{
     NetCounter, PlatformBackend, ProcessAction, SampleOptions, net_metrics, share_of_machine,
@@ -23,12 +24,7 @@ struct CachedProcMeta {
     exec_id: (u64, u64),
     ppid: u32,
     uid: u32,
-    user: String,
-    name: String,
-    group: String,
-    exe_path: String,
-    cmdline: String,
-    cmd_summary: String,
+    text: Arc<ProcessText>,
     ports: Vec<PortInfo>,
 }
 
@@ -180,6 +176,7 @@ impl LinuxBackend {
             user_pct,
             sys_pct,
             idle_pct,
+            exited_pct: 0.0,
             load_avg,
             cores,
             clusters: Vec::new(),
@@ -381,7 +378,7 @@ impl LinuxBackend {
             let address = |i: usize| fields.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
             let exec_id = (address(23), address(25));
             let cache_hit = self.proc_meta.get(&pid).is_some_and(|m| {
-                m.start_ticks == start_ticks && m.exec_id == exec_id && m.name == comm
+                m.start_ticks == start_ticks && m.exec_id == exec_id && m.text.name == comm
             });
 
             if !cache_hit {
@@ -412,12 +409,14 @@ impl LinuxBackend {
                         exec_id,
                         ppid,
                         uid,
-                        user,
-                        name: comm,
-                        group,
-                        exe_path,
-                        cmdline,
-                        cmd_summary,
+                        text: Arc::new(ProcessText {
+                            user,
+                            name: comm,
+                            group,
+                            exe_path,
+                            cmdline,
+                            cmd_summary,
+                        }),
                         ports,
                     },
                 );
@@ -440,12 +439,7 @@ impl LinuxBackend {
                 restricted: false,
                 ppid: meta.ppid,
                 uid: meta.uid,
-                user: meta.user.clone(),
-                name: meta.name.clone(),
-                group: meta.group.clone(),
-                exe_path: meta.exe_path.clone(),
-                cmdline: meta.cmdline.clone(),
-                cmd_summary: meta.cmd_summary.clone(),
+                text: meta.text.clone(),
                 state,
                 cpu_pct,
                 mem_bytes: rss_bytes,
@@ -485,10 +479,6 @@ impl PlatformBackend for LinuxBackend {
         let memory = self.sample_memory();
         let disk = self.sample_disk(dt);
         let net = self.sample_net(dt);
-        let gpu = read_sysfs_gpu();
-        let power = read_sysfs_power();
-        let thermal = read_sysfs_thermal();
-        let battery = read_sysfs_battery();
         let (mut processes, total_threads, running_processes, self_rss_bytes, self_cpu_pct) =
             self.sample_processes(dt, scan_ports);
 
@@ -504,10 +494,7 @@ impl PlatformBackend for LinuxBackend {
             memory,
             disk,
             net,
-            gpu,
-            power,
-            thermal,
-            battery,
+            hardware: Hardware::default(),
             processes,
             meta: SampleMeta {
                 sample_duration_us: t0.elapsed().as_micros() as u64,
@@ -519,7 +506,17 @@ impl PlatformBackend for LinuxBackend {
                 running_processes,
                 port_scan_fresh: scan_ports,
                 tick_index: tick,
+                first: tick == 0,
             },
+        }
+    }
+
+    fn hardware(&mut self) -> Hardware {
+        Hardware {
+            gpu: read_sysfs_gpu(),
+            power: read_sysfs_power(),
+            thermal: read_sysfs_thermal(),
+            battery: read_sysfs_battery(),
         }
     }
 

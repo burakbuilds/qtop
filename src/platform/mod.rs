@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::model::{NetInterface, NetMetrics, ProcessDetail, ProcessInfo, Snapshot};
+use crate::model::{Hardware, NetInterface, NetMetrics, ProcessDetail, ProcessInfo, Snapshot};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -28,6 +28,8 @@ pub struct SampleOptions {
 
 pub trait PlatformBackend: Send {
     fn sample(&mut self, opts: SampleOptions) -> Snapshot;
+    /// Power use is an average since the previous call.
+    fn hardware(&mut self) -> Hardware;
     fn inspect(&mut self, pid: u32, snap: &Snapshot) -> Option<ProcessDetail>;
     /// Refuses to act unless `pid` still belongs to the process identified by `start_id`.
     fn act(&mut self, pid: u32, start_id: u64, action: ProcessAction) -> Result<String, String>;

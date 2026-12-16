@@ -45,10 +45,10 @@ pub(super) fn draw(s: &mut Screen, app: &App, offset: usize) -> usize {
         ("Disk", format!("{} read · {} written", rate(snap.disk.read_bytes_per_sec), rate(snap.disk.write_bytes_per_sec))),
         ("Network", format!("↓ {} · ↑ {}", rate(snap.net.rx_bytes_per_sec), rate(snap.net.tx_bytes_per_sec))),
     ]);
-    if let Some(g) = &snap.gpu {
+    if let Some(g) = &app.hardware.gpu {
         lines.push(("Graphics", format!("{} · {}", fmt_share(g.util_pct), g.name)));
     }
-    if let Some(p) = &snap.power {
+    if let Some(p) = &app.hardware.power {
         let parts: Vec<String> = [
             ("total", p.total_watts),
             ("CPU", p.cpu_watts),
@@ -63,10 +63,10 @@ pub(super) fn draw(s: &mut Screen, app: &App, offset: usize) -> usize {
             lines.push(("Power", parts.join(" · ")));
         }
     }
-    if snap.thermal != ThermalState::Unknown {
-        lines.push(("Heat", snap.thermal.as_str().to_owned()));
+    if app.hardware.thermal != ThermalState::Unknown {
+        lines.push(("Heat", app.hardware.thermal.as_str().to_owned()));
     }
-    if let Some(b) = &snap.battery {
+    if let Some(b) = &app.hardware.battery {
         let state = match b {
             b if b.is_charging => "charging",
             b if b.on_ac => "plugged in",

@@ -261,8 +261,7 @@ impl Screen {
             self.out_buf.push_str("\x1b[0m\x1b[2J");
         }
 
-        let mut cur_style = Style::new();
-        let mut style_known = false;
+        let mut cur_style = None;
         let mut last_x: Option<usize> = None;
         let mut last_y: Option<usize> = None;
 
@@ -283,10 +282,9 @@ impl Screen {
                 if !contiguous {
                     let _ = write!(self.out_buf, "\x1b[{};{}H", y + 1, x + 1);
                 }
-                if !style_known || cell.style != cur_style {
-                    write_sgr(&mut self.out_buf, cell.style, self.truecolor);
-                    cur_style = cell.style;
-                    style_known = true;
+                if cur_style != Some(cell.style) {
+                    write_sgr(&mut self.out_buf, cur_style, cell.style, self.truecolor);
+                    cur_style = Some(cell.style);
                 }
                 self.out_buf.push(cell.ch);
                 self.out_buf.extend(cell.mark);
@@ -308,31 +306,38 @@ impl Screen {
     }
 }
 
-fn write_sgr(out: &mut String, style: Style, truecolor: bool) {
-    out.push_str("\x1b[0");
-    if style.bold {
-        out.push_str(";1");
+/// Colors take up most of the output, so this leaves out those that `old` already set.
+fn write_sgr(out: &mut String, old: Option<Style>, style: Style, truecolor: bool) {
+    let old = old.filter(|o| (style.bold || !o.bold) && (style.reverse || !o.reverse));
+    out.push_str("\x1b[");
+    if old.is_none() {
+        out.push_str("0;");
     }
-    if style.reverse {
-        out.push_str(";7");
+    if style.bold && !old.is_some_and(|o| o.bold) {
+        out.push_str("1;");
     }
-    for (channel, color, default) in [(38, style.fg, theme::INK), (48, style.bg, theme::BASE)] {
+    if style.reverse && !old.is_some_and(|o| o.reverse) {
+        out.push_str("7;");
+    }
+    for (channel, was, color, default) in [
+        (38, old.map(|o| o.fg), style.fg, theme::INK),
+        (48, old.map(|o| o.bg), style.bg, theme::BASE),
+    ] {
+        if was == Some(color) {
+            continue;
+        }
         let c = match color {
             Color::Ansi(n) => n,
             Color::Default => default,
         };
         if truecolor && let Some(rgb) = theme::rgb(c) {
-            let _ = write!(
-                out,
-                ";{channel};2;{};{};{}",
-                rgb >> 16,
-                (rgb >> 8) & 255,
-                rgb & 255
-            );
+            let (r, g, b) = (rgb >> 16, (rgb >> 8) & 255, rgb & 255);
+            let _ = write!(out, "{channel};2;{r};{g};{b};");
         } else {
-            let _ = write!(out, ";{channel};5;{c}");
+            let _ = write!(out, "{channel};5;{c};");
         }
     }
+    out.pop();
     out.push('m');
 }
 
@@ -379,6 +384,20 @@ mod tests {
         screen.set_cell(1, 0, '│', Style::new());
         let text = flushed(&mut screen);
         assert!(text.contains(" │") && !text.contains('日'), "{text:?}");
+    }
+
+    #[test]
+    fn only_changed_parts_of_a_style_are_sent() {
+        let mut screen = Screen::new(4, 1);
+        screen.truecolor = false;
+        let style = |fg| Style::new().fg(fg).bg(9);
+        screen.put_str(0, 0, "a", style(1));
+        screen.put_str(1, 0, "b", style(2));
+        screen.put_str(2, 0, "c", style(2).bold());
+        screen.put_str(3, 0, "d", style(2));
+        let text = flushed(&mut screen);
+        let expected = "\x1b[0;38;5;1;48;5;9ma\x1b[38;5;2mb\x1b[1mc\x1b[0;38;5;2;48;5;9md";
+        assert!(text.contains(expected), "{text:?}");
     }
 
     #[test]

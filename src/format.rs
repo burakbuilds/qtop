@@ -581,7 +581,7 @@ pub fn snapshot_to_json(snap: &Snapshot, process_limit: Option<usize>) -> String
     out.push_str("]},");
 
     out.push_str("\"gpu\":");
-    if let Some(gpu) = &snap.gpu {
+    if let Some(gpu) = &snap.hardware.gpu {
         out.push_str("{\"name\":");
         json_escape(&mut out, &gpu.name);
         let _ = write!(out, ",\"util_pct\":{:.2},\"freq_mhz\":", gpu.util_pct);
@@ -600,7 +600,7 @@ pub fn snapshot_to_json(snap: &Snapshot, process_limit: Option<usize>) -> String
     }
 
     out.push_str(",\"power\":");
-    if let Some(pwr) = &snap.power {
+    if let Some(pwr) = &snap.hardware.power {
         out.push_str("{\"cpu_w\":");
         json_opt_f32(&mut out, pwr.cpu_watts);
         out.push_str(",\"gpu_w\":");
@@ -618,8 +618,8 @@ pub fn snapshot_to_json(snap: &Snapshot, process_limit: Option<usize>) -> String
         out.push_str("null");
     }
 
-    let _ = write!(out, ",\"thermal\":\"{}\",\"battery\":", snap.thermal.as_str());
-    if let Some(bat) = &snap.battery {
+    let _ = write!(out, ",\"thermal\":\"{}\",\"battery\":", snap.hardware.thermal.as_str());
+    if let Some(bat) = &snap.hardware.battery {
         let _ = write!(
             out,
             "{{\"pct\":{:.1},\"charging\":{},\"on_ac\":{}}}",
@@ -792,7 +792,7 @@ pub fn snapshot_to_dump_text(snap: &Snapshot, top_n: usize) -> String {
         fmt_rate(snap.net.tx_bytes_per_sec)
     );
 
-    if let Some(gpu) = &snap.gpu {
+    if let Some(gpu) = &snap.hardware.gpu {
         let _ = write!(out, "GPU  : {} ({}) [{}]", fmt_pct(gpu.util_pct), gpu.name, gpu.source);
         if let Some(f) = gpu.freq_mhz {
             let _ = write!(out, " {}MHz", f);
@@ -805,7 +805,7 @@ pub fn snapshot_to_dump_text(snap: &Snapshot, top_n: usize) -> String {
         out.push_str("GPU  : unavailable\n");
     }
 
-    if let Some(pwr) = &snap.power {
+    if let Some(pwr) = &snap.hardware.power {
         let _ = write!(out, "PWR  :");
         if let Some(w) = pwr.total_watts {
             let _ = write!(out, " total {:.2}W", w);
@@ -822,12 +822,12 @@ pub fn snapshot_to_dump_text(snap: &Snapshot, top_n: usize) -> String {
         if let Some(w) = pwr.dram_watts {
             let _ = write!(out, " · dram {:.2}W", w);
         }
-        let _ = writeln!(out, " · thermal: {} [{}]", snap.thermal.as_str(), pwr.source);
+        let _ = writeln!(out, " · thermal: {} [{}]", snap.hardware.thermal.as_str(), pwr.source);
     } else {
-        let _ = writeln!(out, "PWR  : unavailable · thermal: {}", snap.thermal.as_str());
+        let _ = writeln!(out, "PWR  : unavailable · thermal: {}", snap.hardware.thermal.as_str());
     }
 
-    if let Some(bat) = &snap.battery {
+    if let Some(bat) = &snap.hardware.battery {
         let _ = writeln!(
             out,
             "BAT  : {:.0}% ({})",

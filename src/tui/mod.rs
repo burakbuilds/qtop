@@ -18,13 +18,16 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 
 use crate::cli::{MAX_INTERVAL_MS, MIN_INTERVAL_MS};
 use crate::filter::FilterQuery;
-use crate::model::{MemoryPressure, ProcessDetail, ProcessInfo, ProcessState, Snapshot};
+use crate::model::{Hardware, MemoryPressure, ProcessDetail, ProcessInfo, ProcessState, Snapshot};
 use crate::platform::{PlatformBackend, ProcessAction, SampleOptions};
 use crate::view::{Row, RowId, RowOptions, SortKey, ViewMode, build_rows, interface_rows};
 use history::History;
 use palette::Palette;
 use render::{Layout, render_frame};
 use screen::Screen;
+
+/// Long enough to measure rates, short enough to go unnoticed.
+const SECOND_SAMPLE: Duration = Duration::from_millis(120);
 
 pub struct TuiConfig {
     pub interval_ms: u64,
@@ -44,13 +47,16 @@ enum SamplerCmd {
     SetForcePorts(bool),
     SetInspectPid(Option<u32>),
     SetFrozen(bool),
+    WatchHardware(bool),
     Action(Order),
     Copy(String),
     Quit,
 }
 
-enum SamplerMsg {
-    Snapshot(Box<Snapshot>),
+enum Message {
+    Input(io::Result<Event>),
+    Snapshot(Box<Snapshot>, Option<Box<ProcessDetail>>),
+    Hardware(Box<Hardware>),
     Detail(Option<Box<ProcessDetail>>),
     Toast(String),
 }
@@ -180,48 +186,64 @@ fn restore_terminal() {
 }
 
 pub fn run(mut backend: Box<dyn PlatformBackend>, cfg: TuiConfig) -> io::Result<()> {
-    // Prime two quick samples so tick 0 already has real CPU deltas when TUI opens
-    let _ = backend.sample(SampleOptions {
-        force_port_scan: false,
-    });
-    thread::sleep(Duration::from_millis(120));
-    let first = backend.sample(SampleOptions {
-        force_port_scan: true,
-    });
+    // Show the list right away. Rates need a second sample, which follows shortly.
+    let first = backend.sample(SampleOptions::default());
 
     let (cmd_tx, cmd_rx): (Sender<SamplerCmd>, Receiver<SamplerCmd>) = mpsc::channel();
-    let (msg_tx, msg_rx): (Sender<SamplerMsg>, Receiver<SamplerMsg>) = mpsc::channel();
+    let (msg_tx, msg_rx): (Sender<Message>, Receiver<Message>) = mpsc::channel();
     let interval = cfg.interval_ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS);
     let latest = first.clone();
+    let input_tx = msg_tx.clone();
     let sampler_handle = thread::spawn(move || {
         sampler_loop(backend, latest, interval, cmd_rx, msg_tx);
     });
 
     let _guard = TerminalGuard::enter()?;
+    thread::spawn(move || {
+        loop {
+            let event = event::read();
+            let failed = event.is_err();
+            if input_tx.send(Message::Input(event)).is_err() || failed {
+                break;
+            }
+        }
+    });
     let (tw, th) = terminal::size().unwrap_or((120, 36));
     let mut screen = Screen::new(tw, th);
     let mut stdout = BufWriter::with_capacity(32768, io::stdout());
     let mut app = App::new(first, cfg);
     app.sync_port_watch(&cmd_tx);
     let mut inspect_pid = None;
+    let mut watching_hardware = false;
     let mut dirty = true;
+    let mut next = None;
 
-    loop {
-        while let Ok(msg) = msg_rx.try_recv() {
-            match msg {
-                SamplerMsg::Snapshot(snap) => {
+    'run: loop {
+        while let Some(message) = next.take().or_else(|| msg_rx.try_recv().ok()) {
+            match message {
+                Message::Input(event) => {
+                    match handle_event(&mut app, &mut screen, event?, &cmd_tx) {
+                        Outcome::Exit => break 'run,
+                        Outcome::Changed => dirty = true,
+                        Outcome::Ignored => {}
+                    }
+                    break; // Clicks depend on what is on screen, so draw before the next one.
+                }
+                Message::Snapshot(snap, detail) => {
                     if !app.frozen {
                         app.receive(*snap);
+                        app.show_detail(detail, inspect_pid);
                         dirty = true;
                     }
                 }
-                SamplerMsg::Detail(detail) => {
-                    if detail.as_ref().is_none_or(|d| Some(d.pid) == inspect_pid) {
-                        app.detail = detail.map(|d| *d);
-                        dirty = true;
-                    }
+                Message::Detail(detail) => {
+                    dirty |= app.show_detail(detail, inspect_pid);
                 }
-                SamplerMsg::Toast(text) => {
+                Message::Hardware(hardware) => {
+                    app.hardware = *hardware;
+                    dirty = true;
+                }
+                Message::Toast(text) => {
                     app.show_toast(text);
                     dirty = true;
                 }
@@ -248,42 +270,22 @@ pub fn run(mut backend: Box<dyn PlatformBackend>, cfg: TuiConfig) -> io::Result<
                 app.detail = None;
                 let _ = cmd_tx.send(SamplerCmd::SetInspectPid(target));
             }
+            if app.system.is_some() != watching_hardware {
+                watching_hardware = !watching_hardware;
+                let _ = cmd_tx.send(SamplerCmd::WatchHardware(watching_hardware));
+            }
             render_frame(&mut screen, &mut app);
             screen.flush(&mut stdout)?;
             dirty = false;
         }
 
-        if event::poll(Duration::from_millis(40))? {
-            match event::read()? {
-                Event::Resize(nw, nh) => {
-                    screen.resize(nw, nh);
-                    dirty = true;
-                }
-                Event::Mouse(mouse) => {
-                    let hit = match mouse.kind {
-                        MouseEventKind::Down(MouseButton::Left) => {
-                            screen.action_at(mouse.column as usize, mouse.row as usize)
-                        }
-                        MouseEventKind::ScrollUp => Some(Hit::Key(KeyCode::Up)),
-                        MouseEventKind::ScrollDown => Some(Hit::Key(KeyCode::Down)),
-                        _ => None,
-                    };
-                    if let Some(hit) = hit {
-                        if handle_hit(&mut app, hit, &cmd_tx) {
-                            break;
-                        }
-                        dirty = true;
-                    }
-                }
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if handle_key(&mut app, key, &cmd_tx) {
-                        break;
-                    }
-                    dirty = true;
-                }
-                _ => {}
+        next = match &app.toast {
+            Some((_, expires)) => {
+                let wait = expires.saturating_duration_since(Instant::now());
+                msg_rx.recv_timeout(wait).ok()
             }
-        }
+            None => msg_rx.recv().ok(),
+        };
     }
 
     let _ = cmd_tx.send(SamplerCmd::Quit);
@@ -291,11 +293,51 @@ pub fn run(mut backend: Box<dyn PlatformBackend>, cfg: TuiConfig) -> io::Result<
     Ok(())
 }
 
+enum Outcome {
+    Exit,
+    Changed,
+    Ignored,
+}
+
+fn handle_event(
+    app: &mut App,
+    screen: &mut Screen,
+    event: Event,
+    cmd_tx: &Sender<SamplerCmd>,
+) -> Outcome {
+    let exit = match event {
+        Event::Resize(w, h) => {
+            screen.resize(w, h);
+            false
+        }
+        Event::Mouse(mouse) => {
+            let hit = match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    screen.action_at(mouse.column as usize, mouse.row as usize)
+                }
+                MouseEventKind::ScrollUp => Some(Hit::Key(KeyCode::Up)),
+                MouseEventKind::ScrollDown => Some(Hit::Key(KeyCode::Down)),
+                _ => None,
+            };
+            let Some(hit) = hit else {
+                return Outcome::Ignored;
+            };
+            handle_hit(app, hit, cmd_tx)
+        }
+        Event::Key(key) if key.kind == KeyEventKind::Press => handle_key(app, key, cmd_tx),
+        _ => return Outcome::Ignored,
+    };
+    if exit { Outcome::Exit } else { Outcome::Changed }
+}
+
 struct App {
     snapshot: Snapshot,
+    hardware: Hardware,
     history: History,
     /// Start ID and averaged CPU share per PID.
     averages: HashMap<u32, (u64, f32)>,
+    /// What processes that have exited still add to the averaged total.
+    lingering: f32,
     layout: Layout,
     tab: Tab,
     sort: SortKey,
@@ -333,8 +375,10 @@ impl App {
         };
         let mut app = Self {
             snapshot: snapshot.clone(),
+            hardware: Hardware::default(),
             history: History::default(),
             averages: HashMap::new(),
+            lingering: 0.0,
             layout: Layout::new(80, 24, false),
             tab,
             sort: cfg.initial_sort,
@@ -365,36 +409,68 @@ impl App {
     }
 
     fn receive(&mut self, mut snap: Snapshot) {
-        self.average_cpu(&mut snap);
-        self.history.push(&snap);
+        if !snap.meta.first {
+            self.average_cpu(&mut snap);
+            self.history.push(&snap);
+        }
         self.snapshot = snap;
         self.rebuild_rows();
     }
 
+    /// Ignores details of a process that is no longer selected.
+    fn show_detail(&mut self, detail: Option<Box<ProcessDetail>>, wanted: Option<u32>) -> bool {
+        let current = detail.as_ref().is_none_or(|d| Some(d.pid) == wanted);
+        if current {
+            self.detail = detail.map(|d| *d);
+        }
+        current
+    }
+
     /// Average CPU use over the last few samples, so that the list does not
-    /// reshuffle on every short burst. Sums stay intact because every reading
-    /// is averaged the same way.
+    /// reshuffle on every short burst. An app that starts or exits changes the
+    /// total at once, as far as the measured total confirms it.
     fn average_cpu(&mut self, snap: &mut Snapshot) {
         const NEWEST: f32 = 0.4;
         let blend = |old: f32, new: f32| old + (new - old) * NEWEST;
+        let unlisted = |s: &Snapshot| {
+            let listed: f32 = s.processes.iter().map(|p| p.cpu_pct).sum();
+            s.cpu.total_pct - s.cpu.exited_pct - listed
+        };
+        let hidden = unlisted(snap);
+        let mut started = 0.0;
+        let mut exited: f32 = self.averages.values().map(|(_, share)| share).sum();
+        for p in &mut snap.processes {
+            match self.averages.get(&p.pid) {
+                Some(&(start_id, old)) if start_id == p.start_id => {
+                    exited -= old;
+                    p.cpu_pct = blend(old, p.cpu_pct);
+                }
+                _ => started += p.cpu_pct,
+            }
+        }
         if !self.averages.is_empty() {
             let (old, new) = (&self.snapshot.cpu, &mut snap.cpu);
-            new.total_pct = blend(old.total_pct, new.total_pct);
-            new.user_pct = blend(old.user_pct, new.user_pct);
-            new.sys_pct = blend(old.sys_pct, new.sys_pct);
-        }
-        for p in &mut snap.processes {
-            if let Some(&(start_id, old)) = self.averages.get(&p.pid)
-                && start_id == p.start_id
-            {
-                p.cpu_pct = blend(old, p.cpu_pct);
-            }
+            new.exited_pct = (hidden - unlisted(&self.snapshot)).min(exited).max(0.0);
+            self.lingering = blend(self.lingering + exited, new.exited_pct).max(0.0);
+            let average = blend(old.total_pct, new.total_pct);
+            let step = (new.total_pct - average)
+                .min(started * (1.0 - NEWEST))
+                .max(-self.lingering);
+            self.lingering += step.min(0.0);
+            new.total_pct = average + step;
+            let scale = new.total_pct / average.max(f32::EPSILON);
+            new.user_pct = blend(old.user_pct, new.user_pct) * scale;
+            new.sys_pct = blend(old.sys_pct, new.sys_pct) * scale;
         }
         self.averages = snap
             .processes
             .iter()
             .map(|p| (p.pid, (p.start_id, p.cpu_pct)))
             .collect();
+    }
+
+    fn measured<T>(&self, rate: Option<T>) -> Option<T> {
+        rate.filter(|_| !self.snapshot.meta.first)
     }
 
     fn fit_to(&mut self, w: usize, h: usize) {
@@ -998,13 +1074,14 @@ fn sampler_loop(
     mut latest_snap: Snapshot,
     initial_interval_ms: u64,
     cmd_rx: Receiver<SamplerCmd>,
-    msg_tx: Sender<SamplerMsg>,
+    msg_tx: Sender<Message>,
 ) {
     let mut interval = Duration::from_millis(initial_interval_ms);
     let mut force_ports = false;
     let mut inspect_pid: Option<u32> = None;
     let mut frozen = false;
-    let mut next_tick = Instant::now() + interval;
+    let mut watching_hardware = false;
+    let mut next_tick = Instant::now() + SECOND_SAMPLE;
 
     loop {
         let now = Instant::now();
@@ -1025,15 +1102,21 @@ fn sampler_loop(
                         next_tick = Instant::now();
                     }
                 }
+                SamplerCmd::WatchHardware(on) => {
+                    watching_hardware = on;
+                    if on {
+                        let _ = msg_tx.send(Message::Hardware(Box::new(backend.hardware())));
+                    }
+                }
                 SamplerCmd::SetInspectPid(pid) => {
                     inspect_pid = pid;
                     let detail = pid
                         .and_then(|p| backend.inspect(p, &latest_snap))
                         .map(Box::new);
-                    let _ = msg_tx.send(SamplerMsg::Detail(detail));
+                    let _ = msg_tx.send(Message::Detail(detail));
                 }
                 SamplerCmd::Action(order) => {
-                    let _ = msg_tx.send(SamplerMsg::Toast(carry_out(&mut *backend, order)));
+                    let _ = msg_tx.send(Message::Toast(carry_out(&mut *backend, order)));
                     next_tick = Instant::now();
                 }
                 SamplerCmd::Copy(text) => {
@@ -1041,7 +1124,7 @@ fn sampler_loop(
                         Ok(()) => "Copied to clipboard".to_string(),
                         Err(e) => e,
                     };
-                    let _ = msg_tx.send(SamplerMsg::Toast(msg));
+                    let _ = msg_tx.send(Message::Toast(msg));
                 }
             },
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1056,12 +1139,14 @@ fn sampler_loop(
             let snap = backend.sample(SampleOptions {
                 force_port_scan: force_ports,
             });
-            if let Some(pid) = inspect_pid {
-                let detail = backend.inspect(pid, &snap).map(Box::new);
-                let _ = msg_tx.send(SamplerMsg::Detail(detail));
+            if watching_hardware {
+                let _ = msg_tx.send(Message::Hardware(Box::new(backend.hardware())));
             }
+            let detail = inspect_pid
+                .and_then(|pid| backend.inspect(pid, &snap))
+                .map(Box::new);
             latest_snap = snap.clone();
-            if msg_tx.send(SamplerMsg::Snapshot(Box::new(snap))).is_err() {
+            if msg_tx.send(Message::Snapshot(Box::new(snap), detail)).is_err() {
                 break;
             }
         }
@@ -1265,6 +1350,28 @@ mod tests {
     }
 
     #[test]
+    fn rates_wait_for_the_second_sample() {
+        let mut snap = app("").snapshot;
+        snap.meta.first = true;
+        let cfg = TuiConfig {
+            interval_ms: 1000,
+            initial_filter: String::new(),
+            initial_mode: ViewMode::Grouped,
+            initial_sort: SortKey::Cpu,
+        };
+        let mut s = Session::new(120, 30, "");
+        s.app = App::new(snap.clone(), cfg);
+        let text = s.draw();
+        assert!(text.contains("Measuring") && text.contains("Browser"), "{text}");
+        assert!(!text.contains("30%"), "{text}");
+
+        snap.meta.first = false;
+        s.app.receive(snap);
+        assert!((s.app.snapshot.cpu.total_pct - 60.0).abs() < 0.01);
+        assert!(s.draw().contains("35%"));
+    }
+
+    #[test]
     fn averaging_keeps_apps_adding_up_to_the_total() {
         let mut app = app("");
         let mut next = app.snapshot.clone();
@@ -1274,5 +1381,29 @@ mod tests {
         let sum: f32 = app.rows.iter().filter_map(|r| r.cpu).sum();
         assert!((sum - app.snapshot.cpu.total_pct).abs() < 0.01, "{sum}");
         assert!((app.snapshot.cpu.total_pct - 68.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_system_is_not_blamed_for_apps_that_start_or_exit() {
+        let mut app = app("");
+        let system = |app: &App| app.rows.iter().find(|r| r.system).unwrap().cpu.unwrap();
+        let (before, all) = (system(&app), app.snapshot.clone());
+        let mut without = all.clone();
+        let browser: f32 = all.processes.iter().filter(|p| p.group == "Browser").map(|p| p.cpu_pct).sum();
+        without.processes.retain(|p| p.group != "Browser");
+        assert!(browser > 20.0);
+
+        // The browser was still busy for most of its last interval.
+        without.cpu.total_pct = all.cpu.total_pct - browser * 0.2;
+        app.receive(without.clone());
+        assert!((system(&app) - before).abs() < 0.01, "{}", system(&app));
+        without.cpu.total_pct = all.cpu.total_pct - browser;
+        app.receive(without.clone());
+        assert!((system(&app) - before).abs() < 0.01, "{}", system(&app));
+        assert!((app.snapshot.cpu.total_pct - without.cpu.total_pct).abs() < 0.01);
+
+        app.receive(all.clone());
+        assert!((system(&app) - before).abs() < 0.01, "{}", system(&app));
+        assert!((app.snapshot.cpu.total_pct - all.cpu.total_pct).abs() < 0.01);
     }
 }
