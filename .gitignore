@@ -1,0 +1,7 @@
+/target
+.DS_Store
+.env*
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
