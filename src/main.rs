@@ -4,6 +4,7 @@ mod format;
 mod model;
 mod platform;
 mod tui;
+mod update;
 mod view;
 
 use std::fmt::Display;
@@ -38,6 +39,12 @@ fn main() {
     let mut backend = create_backend();
 
     match cli.mode {
+        Mode::Update => {
+            if let Err(err) = update::run() {
+                eprintln!("qtop: {err}");
+                process::exit(1);
+            }
+        }
         Mode::Tui => {
             if !io::stdout().is_terminal() {
                 eprintln!("qtop: the interactive view needs a terminal (try --dump or --json)");

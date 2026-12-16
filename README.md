@@ -12,9 +12,9 @@ On macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/burakbuilds/qtop/main/install.sh | sh
 ```
 
-Then run `qtop`. The script installs the latest release to `~/.local/bin` or `/usr/local/bin`, and tells you what to do if that folder is not on your `PATH`. Set `QTOP_INSTALL_DIR` to choose another folder. Run the same command again to update.
+Then run `qtop`. The script installs the latest release to `~/.local/bin` or `/usr/local/bin`, and tells you what to do if that folder is not on your `PATH`. Set `QTOP_INSTALL_DIR` to choose another folder. To update later, run `qtop update` or `qtop upgrade`.
 
-On Windows, download `qtop-windows-x64.zip` from the [releases page](https://github.com/burakbuilds/qtop/releases) and move `qtop.exe` to a folder on your `PATH`.
+On Windows, download `qtop-windows-x64.zip` from the [releases page](https://github.com/burakbuilds/qtop/releases) and move `qtop.exe` to a folder on your `PATH`. There, `qtop update` tells you when a newer version is out.
 
 The releases page has the macOS and Linux files too, with checksums in `SHA256SUMS`. The macOS builds are not notarized, so macOS blocks them when they are downloaded with a browser. The install script avoids that.
 
