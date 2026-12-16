@@ -1515,11 +1515,20 @@ mod tests {
             });
         }
         let mut child = command.spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let count = list_fds(child.id() as c_int, &mut vec![0; 8]);
+        let pid = child.id() as c_int;
+        let mut count = list_fds(pid, &mut vec![0; 8]);
+        // A busy machine may need a moment before the new process can be read.
+        for _ in 0..100 {
+            if count == Some(3) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            count = list_fds(pid, &mut vec![0; 8]);
+        }
+        let exited = child.try_wait();
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(count, Some(3));
+        assert_eq!(count, Some(3), "exited: {exited:?}");
         assert_eq!(list_fds(1, &mut vec![0; 4096]).is_some(), unsafe { libc::getuid() } == 0);
     }
 
