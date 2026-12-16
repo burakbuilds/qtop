@@ -244,6 +244,7 @@ fn extract_macos_app_bundle(path: &str) -> Option<&str> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub fn looks_like_version(s: &str) -> bool {
     let trimmed = s.trim();
     !trimmed.is_empty()

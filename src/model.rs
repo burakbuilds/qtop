@@ -146,6 +146,7 @@ pub struct PowerMetrics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
 pub enum ThermalState {
     #[default]
     Unknown,
@@ -175,6 +176,7 @@ pub struct BatteryMetrics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
 pub enum ProcessState {
     Running,
     #[default]
