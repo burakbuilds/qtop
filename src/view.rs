@@ -25,14 +25,22 @@ pub enum ViewMode {
     Grouped,
     Flat,
     Tree,
+    Projects,
+    Agents,
 }
 
 impl ViewMode {
+    pub fn development(self) -> bool {
+        matches!(self, Self::Projects | Self::Agents)
+    }
+
     pub fn next(self) -> Self {
         match self {
             Self::Grouped => Self::Flat,
             Self::Flat => Self::Tree,
-            Self::Tree => Self::Grouped,
+            Self::Tree => Self::Projects,
+            Self::Projects => Self::Agents,
+            Self::Agents => Self::Grouped,
         }
     }
 }
@@ -50,6 +58,7 @@ pub enum SortKey {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RowId {
     App(String),
+    Development(String),
     Pid(u32),
     Interface(String),
 }
@@ -83,7 +92,20 @@ pub struct RowOptions<'a> {
 
 pub fn build_rows(snap: &Snapshot, opts: &RowOptions) -> Vec<Row> {
     let matches = |p: &ProcessInfo| opts.query.matches(p);
-    let mut rows = if let Some(scope) = opts.scope {
+    let mut rows = if opts.mode.development()
+        && let Some(scope) = opts.scope
+    {
+        let Some(group) = snap.development.iter().find(|g| g.key == scope) else {
+            return Vec::new();
+        };
+        snap.processes
+            .iter()
+            .filter(|p| {
+                group.pids.binary_search(&p.pid).is_ok() && opts.query.matches_group(p, &group.name)
+            })
+            .map(|p| process_row(p, String::new()))
+            .collect()
+    } else if let Some(scope) = opts.scope {
         snap.processes
             .iter()
             .filter(|p| app_key(p) == scope && matches(p))
@@ -93,6 +115,7 @@ pub fn build_rows(snap: &Snapshot, opts: &RowOptions) -> Vec<Row> {
         match opts.mode {
             // An app is shown whole when any of its processes match, so that
             // quitting it always means what the row says.
+            ViewMode::Projects | ViewMode::Agents => crate::dev::rows(snap, opts.mode, opts.query),
             ViewMode::Grouped => app_rows(snap, matches),
             ViewMode::Flat => snap
                 .processes
@@ -101,10 +124,13 @@ pub fn build_rows(snap: &Snapshot, opts: &RowOptions) -> Vec<Row> {
                 .map(|p| process_row(p, String::new()))
                 .collect(),
             ViewMode::Tree => {
-                let shown = snap.processes.iter().filter(|p| matches(p)).collect();
-                let mut rows = build_tree(shown, opts.sort, opts.desc);
-                rows.retain(|r| !opts.ports_only || !r.ports.is_empty());
-                return rows;
+                // Build branches from visible nodes so hidden parents leave no dangling lines.
+                let shown = snap
+                    .processes
+                    .iter()
+                    .filter(|p| (!opts.ports_only || !p.ports.is_empty()) && matches(p))
+                    .collect();
+                return build_tree(shown, opts.sort, opts.desc);
             }
         }
     };
@@ -467,6 +493,7 @@ pub mod tests {
 
     pub fn snapshot(processes: Vec<ProcessInfo>, total_pct: f32) -> Snapshot {
         Snapshot {
+            development: Vec::new(),
             timestamp: std::time::SystemTime::now(),
             host: Default::default(),
             cpu: CpuMetrics {
@@ -494,6 +521,35 @@ pub mod tests {
                 desc: true,
             },
         )
+    }
+
+    #[test]
+    fn ports_tree_draws_branches_only_between_visible_processes() {
+        let mut server = mk(11, 10, "server", 2.0, 100);
+        server.ports.push(PortInfo {
+            port: 3000,
+            proto: crate::model::PortProto::Tcp,
+            local_addr: "127.0.0.1".into(),
+        });
+        let mut child = server.clone();
+        child.pid = 12;
+        child.ppid = 11;
+        child.ports[0].port = 3001;
+        let snap = snapshot(vec![mk(10, 1, "shell", 0.0, 50), server, child], 4.0);
+        let rows = build_rows(
+            &snap,
+            &RowOptions {
+                query: &FilterQuery::default(),
+                mode: ViewMode::Tree,
+                scope: None,
+                ports_only: true,
+                sort: SortKey::Ports,
+                desc: true,
+            },
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].prefix, "");
+        assert_eq!(rows[1].prefix, "└─ ");
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub enum FilterTerm {
 #[derive(Debug, Clone, Default)]
 pub struct FilterQuery {
     pub terms: Vec<FilterTerm>,
-    /// The first term that could not be understood. Such terms are not applied.
+    /// Malformed filters must not select an unrelated process.
     pub error: Option<String>,
 }
 
@@ -76,8 +76,21 @@ impl FilterQuery {
         })
     }
 
+    pub fn matches_group(&self, p: &ProcessInfo, name: &str) -> bool {
+        fn matches(term: &FilterTerm, p: &ProcessInfo, name: &str) -> bool {
+            match term {
+                FilterTerm::Not(inner) => !matches(inner, p, name),
+                FilterTerm::Text(q) | FilterTerm::Group(q) => {
+                    contains_ci(name, q) || match_term(term, p)
+                }
+                _ => match_term(term, p),
+            }
+        }
+        self.error.is_none() && self.terms.iter().all(|term| matches(term, p, name))
+    }
+
     pub fn matches(&self, p: &ProcessInfo) -> bool {
-        self.terms.iter().all(|term| match_term(term, p))
+        self.error.is_none() && self.terms.iter().all(|term| match_term(term, p))
     }
 }
 
@@ -106,9 +119,9 @@ fn parse_token(tok: &str) -> Result<FilterTerm, &'static str> {
 
 fn parse_term(tok: &str) -> Result<FilterTerm, &'static str> {
     if let Some((op, value)) = comparison(tok, &["cpu"]) {
-        return match value.trim_end_matches('%').parse::<f64>() {
-            Ok(v) if v.is_finite() => Ok(FilterTerm::Cpu(op, v)),
-            _ => Err("a number, such as cpu>5"),
+        return match value.strip_suffix('%').unwrap_or(value).parse::<f64>() {
+            Ok(v) if (0.0..=100.0).contains(&v) => Ok(FilterTerm::Cpu(op, v)),
+            _ => Err("a percentage from 0 to 100, such as cpu>5"),
         };
     }
     if let Some((op, value)) = comparison(tok, &["mem", "ram"]) {
@@ -257,6 +270,23 @@ mod tests {
         for text in ["node", "iostat", "memcached", "next:dev", "-chrome", "c:\\tools"] {
             assert_eq!(FilterQuery::parse(text).error, None, "{text}");
         }
+    }
+
+    #[test]
+    fn invalid_filters_cannot_select_processes() {
+        let p = sample_proc();
+        for bad in [
+            "node port:65536",
+            "cpu>5%%",
+            "cpu<-1",
+            "cpu>101",
+            "mem>1e300t",
+        ] {
+            let query = FilterQuery::parse(bad);
+            assert!(query.error.is_some(), "{bad}");
+            assert!(!query.matches(&p), "{bad}");
+        }
+        assert!(FilterQuery::parse("cpu>=0% cpu<=100%").matches(&p));
     }
 
     #[test]

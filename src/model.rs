@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    pub development: Vec<crate::dev::Group>,
     pub timestamp: SystemTime,
     pub host: HostInfo,
     pub cpu: CpuMetrics,

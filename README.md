@@ -48,7 +48,8 @@ More keys for when you need them:
 | --- | --- |
 | K / p | Force quit / pause or resume the app |
 | s / r | Sort by usage, name or PID / reverse the order |
-| v | Show apps, all processes or a process tree |
+| v | Cycle through apps, processes, tree, projects and agents |
+| P / A | Toggle project view / agent monitoring |
 | m | Details about this machine, including each core |
 | c / y | Copy the command or PID |
 | + / - | Update faster or slower |
@@ -61,18 +62,41 @@ Background processes of the operating system share one row, named after the syst
 
 Quit asks the app's main process to close and lets it clean up its helpers. Force quit and pause apply to all of its processes. When a row covers several separate programs, or the terminal qtop runs in, the confirmation says so and starts on Cancel. If a process has exited and its PID was reused, qtop sends nothing.
 
+## Projects and coding agents
+
+```sh
+qtop --projects
+qtop --agents
+qtop --view projects --sort mem
+qtop --agents --filter codex --json
+qtop --projects --port 3000 --dump
+```
+
+Use **P** or **A** in the terminal. Press the same key again to return to apps. Enter opens the selected group, Esc returns to the list. Choose a specific process before quitting or pausing it. The Network tab continues to show interfaces for the whole machine.
+
+**Projects** groups recognized developer tools such as Node, Bun, Python, Cargo and their helpers by folder. On macOS and Linux qtop uses the nearest project marker (for example `.git`, `package.json`, `pyproject.toml` or `Cargo.toml`), falling back to the working directory when available. Two directories with the same name stay separate. Helpers inherit the nearest recognized ancestor's project unless they have a project of their own.
+
+**Agents** groups recognizable Codex, Claude Code, Gemini CLI, OpenCode and Aider processes with their descendants. Sessions have separate root PIDs. CPU, memory, disk activity and ports describe local processes. Token usage, API cost and remote activity are outside these measurements.
+
+Detection is heuristic. Resources of a process can appear in both views but count once within a view. Unknown launchers and processes without permission to inspect them may be missing. Windows exposes fewer details here, so detection uses visible executables and project-local paths such as `.venv` or `target`. Developer grouping runs only when requested.
+
+Filtering selects groups with a matching member or label. Totals include the whole selected group. The drill-down keeps the current filter. JSON output uses a `projects` or `agents` array with names, folders, root PIDs, member PIDs, CPU share, memory in bytes, combined disk bytes per second and ports. Sorting and `--top` apply to groups.
+
 ## Command line
 
 ```sh
 qtop --filter 'node mem>200m -chrome'
-qtop --view flat --filter 'port:3000'
+qtop --port 3000
+qtop --port 3000 --json
 qtop --dump --sort mem --top 10
 qtop --json --sort cpu --top 5
 qtop --inspect 1234
 qtop --bench 5 --interval 1000
 ```
 
-Filters combine with AND. Quote expressions containing spaces or comparison operators. Try `cpu>5`, `disk>1m`, `user:alice`, `pid:42` or `state:run`. Put `-` in front of any term to exclude it, as in `-user:root` or `-cpu<1`. A term with an invalid value, such as `mem>2x`, is an error on the command line and is flagged in the search box. CPU thresholds are shares of the whole machine, from 0 to 100. Memory and disk filters use binary units. Disk thresholds apply to combined bytes read and written per second.
+If a dev server says a port is busy, run `qtop --port 3000`. The Ports tab opens with a row for each matching process, so you can inspect the PID before deciding what to do. Add `--dump` or `--json` for a single snapshot. The shortcut accepts ports 1–65535 and combines with `--filter`.
+
+Filters combine with AND. Quote expressions containing spaces or comparison operators. Try `cpu>5`, `disk>1m`, `user:alice`, `pid:42` or `state:run`. Put `-` in front of any term to exclude it, as in `-user:root` or `-cpu<1`. A term with an invalid value, such as `mem>2x`, is an error on the command line and shows no process rows until corrected in the search box. CPU thresholds are shares of the whole machine, from 0 to 100. Memory and disk filters use binary units. Disk thresholds apply to combined bytes read and written per second.
 
 Text snapshots default to 20 processes. JSON includes all matching processes by default. Both sort before applying the limit. Host totals describe the whole system. Network totals skip tunnels and bridges when a physical interface is present, because the same traffic would be counted twice. The benchmark measures sampling without drawing the interface.
 

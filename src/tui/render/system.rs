@@ -91,7 +91,7 @@ pub(super) fn draw(s: &mut Screen, app: &App, offset: usize) -> usize {
             let first = (i - cores_at) * cols;
             for (j, core) in cpu.cores.iter().skip(first).take(cols).enumerate() {
                 let ink = if core.usage_pct >= 90. { HOT } else { ACCENT };
-                bar(s, x + j * 14, y, 7, core.usage_pct, ink, BASE, true);
+                bar(s, (x + j * 14, y), 7, core.usage_pct, ink, BASE, true);
                 let share = fmt_share(core.usage_pct);
                 s.put_right(x + j * 14 + 12, y, &share, text(MUTED, BASE));
             }

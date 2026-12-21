@@ -110,7 +110,7 @@ pub(super) fn render_frame(screen: &mut Screen, app: &mut App) {
     }
 }
 
-fn bar(s: &mut Screen, x: usize, y: usize, w: usize, pct: f32, fg: u8, bg: u8, track: bool) {
+fn bar(s: &mut Screen, (x, y): (usize, usize), w: usize, pct: f32, fg: u8, bg: u8, track: bool) {
     let halves = (pct.clamp(0., 100.) / 100. * (2 * w) as f32).round() as usize;
     for i in 0..w {
         let (ch, ink) = match halves.saturating_sub(2 * i) {
@@ -190,11 +190,19 @@ fn footer(s: &mut Screen, app: &App, y: usize) {
             (Char('?'), "?", "Help"),
             (Char('q'), "q", "Exit"),
         ]
+    } else if app.view_mode.development() && app.scope.is_none() {
+        &[
+            (Enter, "enter", "Open group"),
+            (Char('P'), "P", "Projects"),
+            (Char('A'), "A", "Agents"),
+            (Char('v'), "v", "View"),
+            (Char('q'), "q", "Exit"),
+        ]
     } else if app.scope.is_some() {
         &[
             (Up, "↑↓", "Choose"),
             (Enter, "enter", "Open"),
-            (Esc, "esc", "Back to apps"),
+            (Esc, "esc", "Back"),
             (Delete, "del", "Quit"),
         ]
     } else {
@@ -230,7 +238,8 @@ fn help(s: &mut Screen) {
         ("space", "Pause updates"),
         ("", ""),
         ("s  r", "Sort by name or PID, reverse the order"),
-        ("v", "Show apps, all processes or a tree"),
+        ("v", "Cycle through all five views"),
+        ("P  A", "Projects / coding agent sessions"),
         ("K  p", "Force quit, pause or resume the app"),
         ("c  y", "Copy the command or the PID"),
         ("m", "Details about this machine"),

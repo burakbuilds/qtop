@@ -1,4 +1,5 @@
 mod cli;
+mod dev;
 mod filter;
 mod format;
 mod model;
@@ -70,6 +71,29 @@ fn main() {
             });
             snap.hardware = backend.hardware();
             let query = FilterQuery::parse(&cli.filter);
+            if cli.view_mode.development() {
+                dev::collect(&mut snap);
+                let rows = view::build_rows(
+                    &snap,
+                    &view::RowOptions {
+                        query: &query,
+                        mode: cli.view_mode,
+                        scope: None,
+                        ports_only: false,
+                        sort: cli.sort_key,
+                        desc: true,
+                    },
+                );
+                let json = cli.mode == Mode::Json;
+                let limit = cli.top.unwrap_or(if json { usize::MAX } else { 20 });
+                emit(format::development_output(
+                    &snap,
+                    &rows[..rows.len().min(limit)],
+                    cli.view_mode,
+                    json,
+                ));
+                return;
+            }
             snap.processes.retain(|p| query.matches(p));
             snap.processes
                 .sort_by(|a, b| compare_procs(a, b, cli.sort_key, true));

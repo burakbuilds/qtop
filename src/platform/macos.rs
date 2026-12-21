@@ -542,7 +542,8 @@ impl MacosBackend {
         let mut self_cpu: f32 = 0.0;
         let mut usage = [0u8; 296];
 
-        for (pid, proc) in listed.chunks_exact(KINFO_PROC_SIZE).map(KernProc::parse) {
+        for record in listed.as_chunks::<KINFO_PROC_SIZE>().0 {
+            let (pid, proc) = KernProc::parse(record);
             let pid_raw = pid as c_int;
             if pid_raw <= 0 {
                 continue;
@@ -719,6 +720,7 @@ impl PlatformBackend for MacosBackend {
         self.tick_index = self.tick_index.wrapping_add(1);
 
         Snapshot {
+            development: Vec::new(),
             timestamp: SystemTime::now(),
             host: self.host_info.clone(),
             cpu,
@@ -1108,7 +1110,7 @@ fn read_proc_argv(pid: c_int) -> Option<Vec<String>> {
     if args.is_empty() { None } else { Some(args) }
 }
 
-fn read_proc_cwd(pid: c_int) -> Option<String> {
+pub(super) fn read_proc_cwd(pid: c_int) -> Option<String> {
     let mut buf = [0u8; 2352];
     let n = unsafe {
         proc_pidinfo(

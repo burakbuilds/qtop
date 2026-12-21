@@ -396,7 +396,7 @@ pub fn fit(s: &str, cols: usize) -> usize {
 
 /// Make process-supplied text safe to print. Escape sequences could otherwise
 /// drive the terminal, and direction overrides could disguise a name.
-fn printable(s: &str) -> String {
+pub fn printable(s: &str) -> String {
     s.chars()
         .map(|ch| match ch {
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
@@ -425,10 +425,11 @@ pub fn parse_size_bytes(input: &str) -> Option<u64> {
         (s.as_str(), 1024.0 * 1024.0)
     };
     let val: f64 = num_part.trim().parse().ok()?;
-    if val < 0.0 || !val.is_finite() {
-        return None;
-    }
-    Some((val * mult) as u64)
+    let bytes = val * mult;
+    // Reject out-of-range values instead of silently saturating the cast.
+    (0.0..u64::MAX as f64)
+        .contains(&bytes)
+        .then_some(bytes as u64)
 }
 
 fn json_escape(out: &mut String, s: &str) {
@@ -871,6 +872,87 @@ pub fn snapshot_to_dump_text(snap: &Snapshot, top_n: usize) -> String {
         );
     }
 
+    out
+}
+
+pub fn development_output(
+    snap: &Snapshot,
+    rows: &[crate::view::Row],
+    mode: crate::view::ViewMode,
+    json: bool,
+) -> String {
+    let kind = if mode == crate::view::ViewMode::Agents {
+        "agents"
+    } else {
+        "projects"
+    };
+    let mut out = String::new();
+    if json {
+        let _ = write!(out, "{{\"{kind}\":[");
+    } else {
+        let _ = write!(
+            out,
+            "   CPU    MEMORY       DISK/S    PROCS   {} / PIDS",
+            kind.to_uppercase()
+        );
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let crate::view::RowId::Development(key) = &row.id else {
+            unreachable!()
+        };
+        let group = snap.development.iter().find(|g| g.key == *key).unwrap();
+        if json {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            json_escape(&mut out, &row.name);
+            out.push_str(",\"folder\":");
+            if let Some(folder) = &group.folder {
+                json_escape(&mut out, folder);
+            } else {
+                out.push_str("null");
+            }
+            out.push_str(",\"root_pid\":");
+            json_opt_u32(&mut out, group.root);
+            out.push_str(",\"cpu_pct\":");
+            json_opt_f32(&mut out, row.cpu);
+            out.push_str(",\"mem_bytes\":");
+            json_opt_u64(&mut out, row.mem);
+            let _ = write!(
+                out,
+                ",\"disk_bps\":{:.1},\"pids\":{:?},\"ports\":[",
+                row.disk.unwrap_or_default(),
+                row.pids
+            );
+            for (i, port) in row.ports.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"port\":{},\"proto\":\"{}\"}}",
+                    port.port,
+                    port.proto.as_str()
+                );
+            }
+            out.push_str("]}");
+        } else {
+            let _ = write!(
+                out,
+                "\n{:>6}  {:>8}  {:>11}  {:>7}   {}  {:?}",
+                fmt_pct(row.cpu.unwrap_or_default()),
+                fmt_bytes(row.mem.unwrap_or_default()),
+                fmt_rate_compact(row.disk.unwrap_or_default()),
+                row.pids.len(),
+                printable(&row.name),
+                row.pids
+            );
+        }
+    }
+    if json {
+        out.push_str("]}");
+    }
     out
 }
 

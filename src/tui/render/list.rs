@@ -8,7 +8,7 @@ pub(super) fn draw(s: &mut Screen, app: &App, area: Area) {
     let left = area.x + 1;
     let right = area.x + area.w - 1;
     let inner = right - left;
-    let single = app.scope.is_some() || app.view_mode != ViewMode::Grouped;
+    let single = app.scope.is_some() || matches!(app.view_mode, ViewMode::Tree | ViewMode::Flat);
 
     let (title, value_w, second) = match app.tab {
         Tab::Cpu => ("CPU", 6, "Memory"),
@@ -41,13 +41,15 @@ pub(super) fn draw(s: &mut Screen, app: &App, area: Area) {
     let by_name = app.sort == SortKey::Name;
     let metric = !matches!(app.sort, SortKey::Name | SortKey::Pid);
     if let Some((_, name)) = app.scope.as_ref().filter(|_| !network) {
-        let back = format!("‹ {name}");
+        let back = format!("‹ {}", crate::format::printable(name));
         s.put_str_clipped(left, y, name_w, &back, text(ACCENT, BASE).bold());
         s.hit(left, y, name_w, 1, Hit::Key(KeyCode::Esc));
     } else {
         let label = match app.view_mode {
             _ if network => "Connection",
             ViewMode::Grouped => "App",
+            ViewMode::Projects => "Project",
+            ViewMode::Agents => "Agent session",
             _ => "Process",
         };
         let style = heading(by_name);
@@ -67,8 +69,11 @@ pub(super) fn draw(s: &mut Screen, app: &App, area: Area) {
 
     if app.rows.is_empty() {
         let message = match app.tab {
+            _ if app.query.error.is_some() => "Fix the search or press Esc to clear it".to_owned(),
             _ if !app.filter_text.is_empty() => format!("Nothing matches {}", app.filter_text),
             Tab::Ports => "No app is open to connections".to_owned(),
+            _ if app.view_mode == ViewMode::Projects => "No active projects detected".into(),
+            _ if app.view_mode == ViewMode::Agents => "No coding agents detected".into(),
             _ => "Nothing to show".to_owned(),
         };
         s.put_str_clipped(left, y + 2, inner, &message, text(MUTED, BASE));
@@ -108,12 +113,12 @@ pub(super) fn draw(s: &mut Screen, app: &App, area: Area) {
             continue;
         }
 
-        let name = format!("{}{}", row.prefix, row.name);
+        let name = format!("{}{}", row.prefix, crate::format::printable(&row.name));
         s.put_str_clipped(left, y, name_w, &name, ink);
         let (value, pct) = reading(app, row, busiest, value_w);
         if bar_w > 0 && let Some(pct) = pct {
             let fg = if hot { HOT } else { ACCENT };
-            bar(s, left + name_w + 1, y, bar_w, pct, fg, bg, false);
+            bar(s, (left + name_w + 1, y), bar_w, pct, fg, bg, false);
         }
         let style = match app.tab {
             Tab::Ports => text(ACCENT, bg),

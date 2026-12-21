@@ -29,6 +29,9 @@ pub struct Cli {
 impl Cli {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut args = args.into_iter().peekable();
+        let mut port = None;
+        let mut view = None;
+        let mut sort = None;
         let mut cli = Self {
             mode: Mode::Tui,
             top: None,
@@ -71,6 +74,19 @@ impl Cli {
                             .map_err(|_| invalid())?,
                     );
                 }
+                "--projects" => view = Some(ViewMode::Projects),
+                "--agents" => view = Some(ViewMode::Agents),
+                "--port" => {
+                    if port.is_some() {
+                        return Err("specify --port only once".into());
+                    }
+                    let number = args
+                        .next()
+                        .ok_or_else(missing)?
+                        .parse::<std::num::NonZeroU16>()
+                        .map_err(|_| "--port requires a number from 1 to 65535")?;
+                    port = Some(number);
+                }
                 "--inspect" => {
                     let pid = args
                         .next()
@@ -95,25 +111,19 @@ impl Cli {
                     }
                 }
                 "-v" | "--view" => {
-                    cli.view_mode = match args
-                        .next()
-                        .ok_or_else(missing)?
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
+                    let value = args.next().ok_or_else(missing)?.to_ascii_lowercase();
+                    view = Some(match value.as_str() {
                         "flat" => ViewMode::Flat,
                         "tree" => ViewMode::Tree,
+                        "project" | "projects" => ViewMode::Projects,
+                        "agent" | "agents" => ViewMode::Agents,
                         "grouped" => ViewMode::Grouped,
                         _ => return Err(invalid()),
-                    };
+                    });
                 }
                 "-s" | "--sort" => {
-                    cli.sort_key = match args
-                        .next()
-                        .ok_or_else(missing)?
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
+                    let value = args.next().ok_or_else(missing)?.to_ascii_lowercase();
+                    sort = Some(match value.as_str() {
                         "cpu" => SortKey::Cpu,
                         "mem" | "ram" => SortKey::Mem,
                         "disk" | "io" => SortKey::Disk,
@@ -121,7 +131,7 @@ impl Cli {
                         "name" => SortKey::Name,
                         "ports" | "port" => SortKey::Ports,
                         _ => return Err(invalid()),
-                    };
+                    });
                 }
                 _ => return Err(format!("unknown argument '{arg}'")),
             }
@@ -133,6 +143,25 @@ impl Cli {
                 Mode::Dump | Mode::Json => {}
                 _ => return Err("--top requires --dump or --json".into()),
             }
+        }
+        if let Some(number) = port {
+            if !matches!(cli.mode, Mode::Tui | Mode::Dump | Mode::Json) {
+                return Err("--port requires the interactive view, --dump or --json".into());
+            }
+            if !cli.filter.is_empty() {
+                cli.filter.push(' ');
+            }
+            cli.filter.push_str(&format!("port:{number}"));
+            // A grouped row can include unrelated processes sharing the same executable.
+            cli.view_mode = ViewMode::Flat;
+            cli.sort_key = SortKey::Ports;
+        }
+        cli.view_mode = view.unwrap_or(cli.view_mode);
+        cli.sort_key = sort.unwrap_or(cli.sort_key);
+        if cli.view_mode.development() && !matches!(cli.mode, Mode::Dump | Mode::Json | Mode::Tui) {
+            return Err(
+                "project and agent views require the interactive view, --dump or --json".into(),
+            );
         }
         Ok(cli)
     }
@@ -159,10 +188,13 @@ OPTIONS:
   --json                 Print full snapshot as JSON and exit
   --top <N>              Limit rows in --dump / --json (default: 20 / all). Alone implies --dump
   --bench [N]            Time N samples (1..60, default: 5)
+  --port <N>             Show processes using port N (defaults to the flat Ports view)
   --inspect <PID>        Inspect a single process (cwd, ports, cmd, parent chain) and exit
   -i, --interval <MS>    Refresh interval in milliseconds (250..10000, default: 1000)
   -f, --filter <QUERY>   Process filter (e.g. 'node cpu>5 mem>200m port:3000 -chrome')
-  -v, --view <MODE>      Start with apps, all processes or a tree: grouped | flat | tree
+  -v, --view <MODE>      grouped | flat | tree | projects | agents
+  --projects             Group development processes by project folder
+  --agents               Show coding agent sessions and their children
   -s, --sort <COL>       Sort processes by cpu | mem | disk | ports | name | pid
   -V, --version          Print version
   -h, --help             Print this help",
@@ -191,6 +223,45 @@ mod tests {
     }
 
     #[test]
+    fn port_shortcut_composes_with_filters_and_explicit_preferences() {
+        let cli = parse("--port 3000").unwrap();
+        assert_eq!(cli.mode, Mode::Tui);
+        assert_eq!(cli.view_mode, ViewMode::Flat);
+        assert_eq!(cli.sort_key, SortKey::Ports);
+        assert_eq!(cli.filter, "port:3000");
+        for args in [
+            "--port 8080 -f node --view tree --sort pid --json",
+            "--sort pid --json --view tree -f node --port 8080",
+        ] {
+            let cli = parse(args).unwrap();
+            assert_eq!(cli.mode, Mode::Json);
+            assert_eq!(cli.view_mode, ViewMode::Tree);
+            assert_eq!(cli.sort_key, SortKey::Pid);
+            assert_eq!(cli.filter, "node port:8080");
+        }
+        assert_eq!(parse("--top 5 --port 65535").unwrap().mode, Mode::Dump);
+    }
+
+    #[test]
+    fn developer_views_work_with_cli_output_and_port_selection() {
+        assert_eq!(
+            parse("--agents --json").unwrap().view_mode,
+            ViewMode::Agents
+        );
+        assert_eq!(
+            parse("--view projects --port 8080").unwrap().view_mode,
+            ViewMode::Projects
+        );
+        assert_eq!(
+            parse("--projects --dump").unwrap().view_mode,
+            ViewMode::Projects
+        );
+        assert_eq!(parse("-v agents").unwrap().view_mode, ViewMode::Agents);
+        assert!(parse("--agents --inspect 15").is_err());
+        assert!(parse("--projects --bench").is_err());
+    }
+
+    #[test]
     fn optional_bench_count_preserves_next_flag() {
         let cli = parse("--bench -i 500").unwrap();
         assert_eq!(cli.mode, Mode::Bench { samples: 5 });
@@ -202,6 +273,14 @@ mod tests {
         for args in [
             "--top",
             "--top foo",
+            "--port",
+            "--port 0",
+            "--port 65536",
+            "--port xyz",
+            "--port 1 --port 2",
+            "--port 1 --inspect 42",
+            "--bench --port 42",
+            "update --port 42",
             "--view typo",
             "--sort size",
             "-i xx",

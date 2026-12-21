@@ -32,6 +32,23 @@ impl History {
             let usage = (r.cpu, r.mem.unwrap_or(0), r.disk.unwrap_or(0.0));
             (r.id, [usage.0.unwrap_or(0.0), usage.1 as f32, usage.2 as f32])
         });
+        let development = [
+            crate::view::ViewMode::Projects,
+            crate::view::ViewMode::Agents,
+        ]
+        .into_iter()
+        .filter(|_| !snap.development.is_empty())
+        .flat_map(|mode| crate::dev::rows(snap, mode, &Default::default()))
+        .map(|r| {
+            (
+                r.id,
+                [
+                    r.cpu.unwrap_or(0.),
+                    r.mem.unwrap_or(0) as f32,
+                    r.disk.unwrap_or(0.) as f32,
+                ],
+            )
+        });
         let processes = snap.processes.iter().map(|p| {
             let disk = p.disk_read_bps + p.disk_write_bps;
             (RowId::Pid(p.pid), [p.cpu_pct, p.mem_bytes as f32, disk as f32])
@@ -41,7 +58,7 @@ impl History {
             .map(|r| (r.id, [(r.net.0 + r.net.1) as f32, 0.0, 0.0]));
 
         let mut seen = HashSet::with_capacity(self.rows.len());
-        for (id, usage) in apps.chain(processes).chain(links) {
+        for (id, usage) in apps.chain(development).chain(processes).chain(links) {
             push(self.rows.entry(id.clone()).or_default(), usage);
             seen.insert(id);
         }

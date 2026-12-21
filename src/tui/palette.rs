@@ -8,7 +8,9 @@ use super::theme::*;
 const COMMANDS: &[(&str, char)] = &[
     ("Search", '/'),
     ("Details about this machine", 'm'),
-    ("Show apps, all processes or a tree", 'v'),
+    ("Cycle views (apps, processes, tree…)", 'v'),
+    ("Project view", 'P'),
+    ("Agent monitoring", 'A'),
     ("Sort by usage, name or PID", 's'),
     ("Reverse the order", 'r'),
     ("Pause or resume updates", ' '),
@@ -112,6 +114,16 @@ mod tests {
     fn palette_filters_and_uses_existing_shortcuts() {
         let mut p = Palette::default();
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for (query, expected) in [("project", 'P'), ("agent", 'A')] {
+            let mut menu = Palette::default();
+            for ch in query.chars() {
+                menu.handle(key(KeyCode::Char(ch)));
+            }
+            assert_eq!(
+                menu.handle(key(KeyCode::Enter)).unwrap().code,
+                KeyCode::Char(expected)
+            );
+        }
         for ch in "tree".chars() {
             p.handle(key(KeyCode::Char(ch)));
         }

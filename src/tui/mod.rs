@@ -45,6 +45,7 @@ struct Order {
 enum SamplerCmd {
     SetInterval(u64),
     SetForcePorts(bool),
+    WatchDevelopment(bool),
     SetInspectPid(Option<u32>),
     SetFrozen(bool),
     WatchHardware(bool),
@@ -187,7 +188,11 @@ fn restore_terminal() {
 
 pub fn run(mut backend: Box<dyn PlatformBackend>, cfg: TuiConfig) -> io::Result<()> {
     // Show the list right away. Rates need a second sample, which follows shortly.
-    let first = backend.sample(SampleOptions::default());
+    let mut first = backend.sample(SampleOptions::default());
+    let watching_dev = cfg.initial_mode.development();
+    if watching_dev {
+        crate::dev::collect(&mut first);
+    }
 
     let (cmd_tx, cmd_rx): (Sender<SamplerCmd>, Receiver<SamplerCmd>) = mpsc::channel();
     let (msg_tx, msg_rx): (Sender<Message>, Receiver<Message>) = mpsc::channel();
@@ -195,7 +200,7 @@ pub fn run(mut backend: Box<dyn PlatformBackend>, cfg: TuiConfig) -> io::Result<
     let latest = first.clone();
     let input_tx = msg_tx.clone();
     let sampler_handle = thread::spawn(move || {
-        sampler_loop(backend, latest, interval, cmd_rx, msg_tx);
+        sampler_loop(backend, latest, interval, watching_dev, cmd_rx, msg_tx);
     });
 
     let _guard = TerminalGuard::enter()?;
@@ -579,6 +584,16 @@ impl App {
     }
 
     fn main_process(&self, row: &Row) -> Option<&ProcessInfo> {
+        if let RowId::Development(key) = &row.id
+            && let Some(root) = self
+                .snapshot
+                .development
+                .iter()
+                .find(|g| g.key == *key)
+                .and_then(|g| g.root)
+        {
+            return self.snapshot.processes.iter().find(|p| p.pid == root);
+        }
         self.roots(row)
             .into_iter()
             .max_by_key(|p| (p.mem_bytes, std::cmp::Reverse(p.pid)))
@@ -627,6 +642,9 @@ impl App {
             return Vec::new();
         };
         let mut out = Vec::new();
+        if matches!(row.id, RowId::Development(_)) {
+            return vec![Button::ShowAll];
+        }
         if !row.system && !row.pids.is_empty() {
             out.extend([Button::Quit, Button::ForceQuit]);
             if !cfg!(windows) {
@@ -657,6 +675,15 @@ impl App {
 
     /// Returns true when the answer is to leave qtop itself.
     fn press(&mut self, button: Button, cmd_tx: &Sender<SamplerCmd>) -> bool {
+        if button != Button::ShowAll
+            && self
+                .rows
+                .get(self.selected)
+                .is_some_and(|r| matches!(r.id, RowId::Development(_)))
+        {
+            self.show_toast("Open the group and select one process first".into());
+            return false;
+        }
         match button {
             Button::Quit => return self.ask(ProcessAction::Terminate),
             Button::ForceQuit => return self.ask(ProcessAction::Kill),
@@ -669,7 +696,7 @@ impl App {
             }
             Button::ShowAll => {
                 if let Some(Row {
-                    id: RowId::App(key),
+                    id: RowId::App(key) | RowId::Development(key),
                     name,
                     ..
                 }) = self.rows.get(self.selected)
@@ -699,6 +726,10 @@ impl App {
             return false;
         };
         if row.pids.is_empty() {
+            return false;
+        }
+        if matches!(row.id, RowId::Development(_)) {
+            self.show_toast("Open the group and select one process first".into());
             return false;
         }
         if row.system {
@@ -960,6 +991,14 @@ fn handle_key(app: &mut App, key: KeyEvent, cmd_tx: &Sender<SamplerCmd>) -> bool
             app.follow_top = true;
         }
         KeyCode::End | KeyCode::Char('G') => app.select(usize::MAX),
+        KeyCode::Enter
+            if app
+                .rows
+                .get(app.selected)
+                .is_some_and(|r| matches!(r.id, RowId::Development(_))) =>
+        {
+            return app.press(Button::ShowAll, cmd_tx);
+        }
         KeyCode::Enter | KeyCode::Char('i') => app.open_panel(),
         code => return handle_shortcut(app, code, cmd_tx),
     }
@@ -993,8 +1032,25 @@ fn handle_shortcut(app: &mut App, code: KeyCode, cmd_tx: &Sender<SamplerCmd>) ->
                 .is_some_and(|row| app.is_paused(row));
             return app.press(if paused { Button::Resume } else { Button::Pause }, cmd_tx);
         }
-        KeyCode::Char('v') => {
-            app.view_mode = app.view_mode.next();
+        KeyCode::Char(key @ ('v' | 'P' | 'A')) => {
+            let previous = app.view_mode;
+            app.view_mode = match key {
+                'P' => ViewMode::Projects,
+                'A' => ViewMode::Agents,
+                _ => previous.next(),
+            };
+            if app.view_mode == previous {
+                app.view_mode = ViewMode::Grouped;
+            }
+            if previous.development() != app.view_mode.development() {
+                if app.frozen && app.view_mode.development() {
+                    crate::dev::collect(&mut app.snapshot);
+                }
+                let _ = cmd_tx.send(SamplerCmd::WatchDevelopment(app.view_mode.development()));
+            }
+            if app.tab == Tab::Network && app.view_mode.development() {
+                app.set_tab(Tab::Cpu, cmd_tx);
+            }
             app.scope = None;
             app.show_from_top();
         }
@@ -1073,6 +1129,7 @@ fn sampler_loop(
     mut backend: Box<dyn PlatformBackend>,
     mut latest_snap: Snapshot,
     initial_interval_ms: u64,
+    mut watching_dev: bool,
     cmd_rx: Receiver<SamplerCmd>,
     msg_tx: Sender<Message>,
 ) {
@@ -1092,6 +1149,12 @@ fn sampler_loop(
                 SamplerCmd::SetInterval(ms) => {
                     interval = Duration::from_millis(ms.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS));
                     next_tick = Instant::now() + interval;
+                }
+                SamplerCmd::WatchDevelopment(on) => {
+                    watching_dev = on;
+                    if on && !frozen {
+                        next_tick = Instant::now();
+                    }
                 }
                 SamplerCmd::SetForcePorts(v) => {
                     force_ports = v;
@@ -1136,9 +1199,12 @@ fn sampler_loop(
             if frozen {
                 continue;
             }
-            let snap = backend.sample(SampleOptions {
+            let mut snap = backend.sample(SampleOptions {
                 force_port_scan: force_ports,
             });
+            if watching_dev {
+                crate::dev::collect(&mut snap);
+            }
             if watching_hardware {
                 let _ = msg_tx.send(Message::Hardware(Box::new(backend.hardware())));
             }
@@ -1256,6 +1322,51 @@ mod tests {
 
         fn selected(&self) -> &str {
             &self.app.rows[self.app.selected].name
+        }
+    }
+
+    #[test]
+    fn malformed_search_never_targets_the_unfiltered_top_row() {
+        let mut s = Session::new(120, 30, "");
+        s.keys("/port:70000");
+        s.key(KeyCode::Enter);
+        assert!(s.app.rows.is_empty());
+        assert!(s.draw().contains("Fix the search"));
+        s.key(KeyCode::Delete);
+        s.keys("Kp");
+        assert!(s.app.confirm.is_none() && s.orders().is_empty());
+        s.key(KeyCode::Esc);
+        assert!(!s.app.rows.is_empty());
+        s.keys("/port:5432");
+        s.key(KeyCode::Enter);
+        assert_eq!(s.selected(), "postgres");
+    }
+
+    #[test]
+    fn developer_groups_open_without_sending_process_actions() {
+        for (width, height) in [(40, 9), (80, 18), (140, 38)] {
+            let mut s = Session::new(width, height, "");
+            for (key, root) in [('P', None), ('A', Some(30))] {
+                s.app.snapshot.development = vec![crate::dev::Group {
+                    key: "test".into(),
+                    name: "demo".into(),
+                    folder: Some("/demo".into()),
+                    root,
+                    pids: vec![30],
+                }];
+                s.key(KeyCode::Char(key));
+                assert_eq!(s.selected(), "demo");
+                assert_eq!(s.app.buttons(), vec![Button::ShowAll]);
+                s.key(KeyCode::Delete);
+                s.keys("Kp");
+                assert!(s.orders().is_empty() && s.app.confirm.is_none());
+                s.key(KeyCode::Enter);
+                assert_eq!(s.selected(), "postgres");
+                s.key(KeyCode::Esc);
+                assert_eq!(s.selected(), "demo");
+                s.key(KeyCode::Char(key));
+                assert_eq!(s.app.view_mode, ViewMode::Grouped);
+            }
         }
     }
 

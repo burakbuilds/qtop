@@ -150,7 +150,15 @@ pub(super) fn summary(s: &mut Screen, app: &App, area: Area) {
         if let Some(pct) = info.pct
             && end + 8 <= area.x + area.w
         {
-            bar(s, end, area.y, area.x + area.w - end, pct, ink, BASE, true);
+            bar(
+                s,
+                (end, area.y),
+                area.x + area.w - end,
+                pct,
+                ink,
+                BASE,
+                true,
+            );
         }
         return;
     }
@@ -158,7 +166,7 @@ pub(super) fn summary(s: &mut Screen, app: &App, area: Area) {
     let w = area.w - (x - area.x);
     s.put_str_clipped(x, area.y, w, &info.label, text(INK, BASE).bold());
     match (info.pct, app.history.host(app.tab)) {
-        (Some(pct), _) => bar(s, x, area.y + 1, w, pct, ink, BASE, true),
+        (Some(pct), _) => bar(s, (x, area.y + 1), w, pct, ink, BASE, true),
         (None, Some(samples)) => {
             let ceiling = samples.iter().copied().fold(1024., f32::max);
             let line = Area { x: x + 1, y: area.y + 1, w: w - 1, h: 1 };

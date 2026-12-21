@@ -427,6 +427,7 @@ impl PlatformBackend for WindowsBackend {
         self.tick_index = self.tick_index.wrapping_add(1);
 
         Snapshot {
+            development: Vec::new(),
             timestamp: SystemTime::now(),
             host: self.host_info.clone(),
             cpu,

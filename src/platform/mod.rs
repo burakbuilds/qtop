@@ -36,6 +36,24 @@ pub trait PlatformBackend: Send {
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String>;
 }
 
+pub fn working_directory(pid: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_proc_cwd(pid as libc::c_int)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 fn stale_pid(pid: u32) -> String {
     format!("PID {pid} has exited or been reused. Nothing was sent.")
 }

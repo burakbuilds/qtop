@@ -89,7 +89,7 @@ fn headings(app: &App, row: &Row) -> (String, String) {
             about.push_str(&format!(" · {}", p.user));
         }
     }
-    (row.name.clone(), about)
+    (crate::format::printable(&row.name), about)
 }
 
 fn recent(s: &mut Screen, app: &App, row: &Row, area: Area) {
@@ -174,6 +174,16 @@ fn facts(app: &App, row: &Row, w: usize) -> Vec<(String, String)> {
         add("Up", format!("{}/s", fmt_size(row.net.1)));
         return out;
     }
+    if let RowId::Development(key) = &row.id
+        && let Some(g) = app.snapshot.development.iter().find(|g| g.key == *key)
+    {
+        if let Some(dir) = &g.folder {
+            add("Project", short_home(&crate::format::printable(dir)));
+        }
+        if let Some(pid) = g.root {
+            add("Root PID", pid.to_string());
+        }
+    }
     let hidden = || match cfg!(windows) {
         _ if app.snapshot.meta.first => "–".to_owned(),
         true => "needs administrator rights".to_owned(),
@@ -195,6 +205,11 @@ fn facts(app: &App, row: &Row, w: usize) -> Vec<(String, String)> {
     }
     if !row.ports.is_empty() {
         add("Ports", list_ports(&row.ports, w));
+    }
+    if matches!(row.id, RowId::Development(_)) {
+        let pids = row.pids.iter().map(u32::to_string).collect::<Vec<_>>();
+        add("PIDs", truncate_ellipsis(&pids.join(", "), w));
+        return out;
     }
     if row.system && row.pids.len() > 1 {
         return out;
@@ -242,7 +257,11 @@ fn buttons(s: &mut Screen, app: &App, row: &Row, x: usize, y: usize, w: usize, g
         } else {
             text(INK, PANEL)
         };
-        let label = format!("Show all {} processes", row.pids.len());
+        let label = if row.pids.len() == 1 {
+            "Show process".into()
+        } else {
+            format!("Show all {} processes", row.pids.len())
+        };
         if focused {
             s.fill(x, y, w, 1, style);
         }
