@@ -1,0 +1,150 @@
+/// Colours, and a screen that remembers what a click on each part of it means.
+namespace qtop
+
+/// Roles of colours. The numbers are also the xterm-256 fallbacks.
+pub const BASE: u8 = 234
+pub const PANEL: u8 = 235
+pub const FIELD: u8 = 236
+pub const TRACK: u8 = 237
+pub const BUTTON: u8 = 239
+pub const FAINT: u8 = 245
+pub const MUTED: u8 = 248
+pub const INK: u8 = 255
+pub const DARK: u8 = 233
+pub const ACCENT: u8 = 75
+/// Reserved for things that need attention.
+pub const HOT: u8 = 215
+pub const FOCUS: u8 = 24
+
+priv fn rgb(role: u8) -> u32 {
+    match role {
+        BASE => 0x16181c
+        PANEL => 0x1f2228
+        FIELD => 0x282c34
+        TRACK => 0x383e48
+        BUTTON => 0x414854
+        FAINT => 0x8a909b
+        MUTED => 0xa3a8b2
+        DARK => 0x0d1218
+        ACCENT => 0x63b0ff
+        HOT => 0xffa24d
+        FOCUS => 0x263c54
+        _ => 0xf0f1f3
+    }
+}
+
+@derive(Copy)
+pub struct Ink { fg: u8, bg: u8, bold: bool = false }
+
+pub fn ink(fg: u8, bg: u8) -> Ink { Ink { fg, bg } }
+
+pub fn Ink.bold(i: Ink) -> Ink { Ink { bold: true, ..i } }
+
+@derive(Copy)
+pub struct Area { x: u64, y: u64, w: u64, h: u64 }
+
+@derive(Copy)
+pub enum Hit {
+    Key(u32)
+    Tab(Tab)
+    Sort(Sort)
+    Row(u64)
+    Button(u64)
+    Answer(bool)
+    Command(u64)
+    ClearFilter
+}
+
+struct Target { at: Area, hit: Hit }
+
+pub struct Canvas {
+    screen: terminal.Screen
+    truecolor: bool
+    targets: Vec<Target> = []
+}
+
+pub fn Canvas.new(caps: terminal.Caps, cols: u16, rows: u16, truecolor: bool) -> Canvas {
+    let screen = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, cols, rows)
+    // Draw each frame at once. A terminal that does not know the mode ignores it.
+    screen.enc.sync = true
+    Canvas { screen, truecolor }
+}
+
+pub fn Canvas.width(c: Canvas) -> u64 { c.screen.grid.cols }
+
+pub fn Canvas.height(c: Canvas) -> u64 { c.screen.grid.rows }
+
+priv fn Canvas.color(c: Canvas, role: u8) -> terminal.Color {
+    if c.truecolor { terminal.hex_color(rgb(role)) } else { terminal.palette(role) }
+}
+
+priv fn Canvas.style(c: Canvas, i: Ink) -> terminal.Style {
+    terminal.style_full(c.color(i.fg), c.color(i.bg), if i.bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE })
+}
+
+pub fn Canvas.clear(mut c: Canvas) {
+    c.targets.clear()
+    terminal.hide_cursor(mut c.screen.grid)
+    c.fill(0, 0, c.width(), c.height(), ink(INK, BASE))
+}
+
+pub fn Canvas.fill(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, i: Ink) {
+    let style = c.style(i)
+    terminal.clear_rect(mut c.screen.grid, terminal.rect(x, y, w, h), style)
+}
+
+/// Draws one character. Every character given here is one cell wide.
+pub fn Canvas.cell(mut c: Canvas, x: u64, y: u64, char: u32, i: Ink) {
+    let style = c.style(i)
+    terminal.put_char(mut c.screen.grid, x, y, std.text.Char(char), style)
+}
+
+/// Draws text up to the right edge of the screen and returns where it ends.
+pub fn Canvas.put(mut c: Canvas, x: u64, y: u64, text: str, i: Ink) -> u64 {
+    let style = c.style(i)
+    std.num.min(terminal.put_str(mut c.screen.grid, x, y, text, style), c.width())
+}
+
+/// Draws text in at most `w` columns, with an ellipsis when it does not fit.
+pub fn Canvas.put_clipped(mut c: Canvas, x: u64, y: u64, w: u64, text: str, i: Ink) {
+    if x >= c.width() || w == 0 { return }
+    let room = std.num.min(w, c.width() - x)
+    let _ = c.put(x, y, truncate_ellipsis(text, room), i)
+}
+
+pub fn Canvas.put_right(mut c: Canvas, edge: u64, y: u64, text: str, i: Ink) {
+    let _ = c.put(less(edge, text_width(text)), y, text, i)
+}
+
+pub fn Canvas.set_cursor(mut c: Canvas, x: u64, y: u64) {
+    if x < c.width() && y < c.height() { terminal.set_cursor(mut c.screen.grid, x, y, true) }
+}
+
+pub fn Canvas.on_click(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, hit: Hit) {
+    c.targets.push(Target { at: Area { x, y, w, h }, hit })
+}
+
+pub fn Canvas.hit_at(c: Canvas, x: u64, y: u64) -> Option<Hit> {
+    for n in 0..c.targets.len() {
+        let t = c.targets[c.targets.len() - 1 - n]
+        if x >= t.at.x && x < t.at.x + t.at.w && y >= t.at.y && y < t.at.y + t.at.h { return .Some(t.hit) }
+    }
+    .None
+}
+
+/// Dims everything drawn so far, for a dialog on top of it.
+pub fn Canvas.shade(mut c: Canvas) {
+    c.targets.clear()
+    terminal.hide_cursor(mut c.screen.grid)
+    let faded = c.style(ink(BUTTON, BASE))
+    for y in 0..c.height() {
+        for x in 0..c.width() {
+            if terminal.cell_width(c.screen.grid, x, y) == 0 { continue }
+            let text = terminal.cell_text(c.screen.grid, x, y)
+            let _ = terminal.put_str(mut c.screen.grid, x, y, if text.is_empty() { " " } else { text }, faded)
+        }
+    }
+}
+
+/// `a - b`, but never below zero.
+pub fn less(a: u64, b: u64) -> u64 { std.u64.saturating_sub(a, b) }

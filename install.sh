@@ -40,7 +40,14 @@ main() {
     fi
 
     file=qtop-$os-$arch.tar.gz
-    url=https://github.com/burakbuilds/qtop/releases/latest/download
+    url=https://github.com/burakbuilds/qtop/releases
+    # Releases after 0.1.2 need Apple silicon and macOS 15.
+    if [ "$os-$arch" = macos-arm64 ] && [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ]; then
+        url=$url/latest/download
+    else
+        echo "This computer gets qtop 0.1.2, the last release for it"
+        url=$url/download/v0.1.2
+    fi
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
 

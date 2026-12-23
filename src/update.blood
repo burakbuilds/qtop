@@ -1,0 +1,50 @@
+/// `qtop update`: replaces this copy of qtop with the latest release.
+namespace qtop
+
+priv const LATEST: str = "https://github.com/burakbuilds/qtop/releases/latest"
+priv const SCRIPTS: str = "https://raw.githubusercontent.com/burakbuilds/qtop"
+/// Runs the install script $1 for the folder $2. The script is read in full before any of it runs.
+priv const INSTALL: str = "script=$$(curl -fsSL --max-time 20 \"$$1\") && printf '%s\\n' \"$$script\" | QTOP_INSTALL_DIR=\"$$2\" sh"
+
+pub struct UpdateFailed { about: str }
+
+pub fn update() needs { std.sys.Process, std.sys.Stdio } fails { UpdateFailed, std.sys.IoError } {
+    let curl = std.sys.command("curl")
+    curl.args = ["-fsSIL", "--max-time", "20", LATEST]
+    let answer = try { std.sys.Process.run(curl)?.stdout } catch {
+        std.sys.Nonzero { output } => fail UpdateFailed { about: "cannot check for updates: ${output.stderr.trim()}" }
+        std.sys.IoError { .. } => fail UpdateFailed { about: "updating needs curl" }
+    }
+    let latest = tagged_version(answer) ?? fail UpdateFailed { about: "cannot tell what the latest version is" }
+    if !is_newer(latest, VERSION) {
+        std.sys.Stdio.write_out("qtop $VERSION is already up to date\n")?
+        return
+    }
+    let exe = std.sys.Process.self_path() ?? fail UpdateFailed { about: "cannot find the installed qtop" }
+    let folder = exe[..exe.rfind("/") ?? 0]
+    std.sys.Stdio.write_out("Updating qtop $VERSION to $latest\n")?
+    let sh = std.sys.command("sh")
+    sh.args = ["-c", INSTALL, "sh", "$SCRIPTS/v$latest/install.sh", folder.clone()]
+    sh.stdout = .Inherit
+    sh.stderr = .Inherit
+    let _ = std.sys.Process.run(sh) ?? fail UpdateFailed { about: "$exe was not updated" }
+}
+
+/// The latest release redirects to a page that is named after its version.
+pub fn tagged_version(headers: str) -> Option<str> {
+    let mark = "/releases/tag/v"
+    let at = headers.rfind(mark) ?? return .None
+    let version = std.text.split_whitespace(headers[at + mark.len()..]).get_cloned(0)?
+    let _ = numbers(version)?
+    .Some(version)
+}
+
+pub fn is_newer(a: str, b: str) -> bool {
+    std.slice.cmp(numbers(a) ?? [], numbers(b) ?? []) is .Greater
+}
+
+priv fn numbers(version: str) -> Option<Vec<u32>> {
+    let parts: Vec<u32> = []
+    for part in version.split(".") { parts.push(std.num.parse_u32(part) ?? return .None) }
+    .Some(parts)
+}

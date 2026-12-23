@@ -1,0 +1,305 @@
+/// Graphics, power, heat and battery, read through IOKit and IOReport.
+/// CoreFoundation references are plain addresses here; 0 is NULL.
+namespace qtop
+
+pub shareable extern service Kit {
+    fn release(cf: u64) = "CFRelease";
+    fn type_of(cf: u64) -> u64 = "CFGetTypeID";
+    fn string_type() -> u64 = "CFStringGetTypeID";
+    fn number_type() -> u64 = "CFNumberGetTypeID";
+    fn dict_type() -> u64 = "CFDictionaryGetTypeID";
+    fn array_type() -> u64 = "CFArrayGetTypeID";
+    fn bool_type() -> u64 = "CFBooleanGetTypeID";
+    fn bool_value(cf: u64) -> u8 = "CFBooleanGetValue";
+    fn string_new(alloc: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    fn string_copy(cf: u64, @ptr mut out: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    fn number_value(cf: u64, kind: i64, mut out: i64) -> u8 = "CFNumberGetValue";
+    fn dict_count(cf: u64) -> i64 = "CFDictionaryGetCount";
+    fn dict_value(cf: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    fn dict_copy(alloc: u64, capacity: i64, cf: u64) -> u64 = "CFDictionaryCreateMutableCopy";
+    fn array_count(cf: u64) -> i64 = "CFArrayGetCount";
+    fn array_value(cf: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex";
+    fn matching(class: std.ffi.CStr) -> u64 = "IOServiceMatching";
+    fn services(port: u32, matching: u64, mut iterator: u32) -> i32 = "IOServiceGetMatchingServices";
+    fn next(iterator: u32) -> u32 = "IOIteratorNext";
+    fn release_object(object: u32) -> i32 = "IOObjectRelease";
+    fn properties(entry: u32, mut out: u64, alloc: u64, options: u32) -> i32 = "IORegistryEntryCreateCFProperties";
+    fn power_info() -> u64 = "IOPSCopyPowerSourcesInfo";
+    fn power_list(info: u64) -> u64 = "IOPSCopyPowerSourcesList";
+    fn power_source(info: u64, source: u64) -> u64 = "IOPSGetPowerSourceDescription";
+    fn channels(group: u64, subgroup: u64, a: u64, b: u64, c: u64) -> u64 = "IOReportCopyChannelsInGroup";
+    fn merge(into: u64, from: u64, reserved: u64) = "IOReportMergeChannels";
+    fn subscribe(a: u64, wanted: u64, mut got: u64, id: u64, options: u64) -> u64 = "IOReportCreateSubscription";
+    fn samples(subscription: u64, channels: u64, options: u64) -> u64 = "IOReportCreateSamples";
+    fn delta(before: u64, after: u64, options: u64) -> u64 = "IOReportCreateSamplesDelta";
+    fn channel_name(channel: u64) -> u64 = "IOReportChannelGetChannelName";
+    fn channel_unit(channel: u64) -> u64 = "IOReportChannelGetUnitLabel";
+    fn integer(channel: u64, index: i32) -> i64 = "IOReportSimpleGetIntegerValue";
+    fn state_count(channel: u64) -> i32 = "IOReportStateGetCount";
+    fn state_name(channel: u64, index: i32) -> u64 = "IOReportStateGetNameForIndex";
+    fn state_time(channel: u64, index: i32) -> i64 = "IOReportStateGetResidency";
+    fn notify_register(name: std.ffi.CStr, mut token: i32) -> u32 = "notify_register_check";
+    fn notify_state(token: i32, mut state: u64) -> u32 = "notify_get_state";
+}
+
+priv const UTF8: u32 = 0x0800_0100
+priv const SINT64: i64 = 4
+
+/// Takes about a tenth of a second to set up, so this waits until it is needed.
+/// Lives until qtop exits.
+pub struct Sensors {
+    thermal_token: Option<i32>
+    gpu_name: str
+    /// The IOReport subscription, its channels and the last sample. 0 when unavailable.
+    subscription: u64
+    channels: u64
+    sample: u64
+    sampled_at: u64
+}
+
+priv fn release(cf: u64) needs { Kit } { if cf != 0 { Kit.release(cf) } }
+
+/// The value for `key`, borrowed from the dictionary.
+priv fn lookup(dict: u64, key: std.ffi.CStr) -> u64 needs { Kit } {
+    if dict == 0 { return 0 }
+    let name = Kit.string_new(0, key, UTF8)
+    if name == 0 { return 0 }
+    defer Kit.release(name)
+    Kit.dict_value(dict, name)
+}
+
+priv fn as_dict(cf: u64) -> u64 needs { Kit } { if cf != 0 && Kit.type_of(cf) == Kit.dict_type() { cf } else { 0 } }
+
+priv fn as_text(cf: u64) -> Option<str> needs { Kit } {
+    if cf == 0 || Kit.type_of(cf) != Kit.string_type() { return .None }
+    let buf: [u8; 256] = [0; 256]
+    if Kit.string_copy(cf, mut buf, 256, UTF8) == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf[..std.bytes.find_byte(buf, 0, 256, 0)]))
+}
+
+priv fn as_number(cf: u64) -> Option<i64> needs { Kit } {
+    if cf == 0 || Kit.type_of(cf) != Kit.number_type() { return .None }
+    let value: i64 = 0
+    if Kit.number_value(cf, SINT64, mut value) == 0 { .None } else { .Some(value) }
+}
+
+priv fn number_for(dict: u64, key: std.ffi.CStr) -> Option<i64> needs { Kit } { as_number(lookup(dict, key)) }
+
+/// The properties of every service of this class. The caller releases them.
+priv fn service_properties(class: std.ffi.CStr) -> Vec<u64> needs { Kit } {
+    let out: Vec<u64> = []
+    let iterator: u32 = 0
+    if Kit.services(0, Kit.matching(class), mut iterator) != 0 { return out }
+    loop {
+        let service = Kit.next(iterator)
+        if service == 0 { break }
+        let properties: u64 = 0
+        if Kit.properties(service, mut properties, 0, 0) == 0 && properties != 0 { out.push(properties) }
+        let _ = Kit.release_object(service)
+    }
+    let _ = Kit.release_object(iterator)
+    out
+}
+
+/// Bytes read and written by all disks since the machine started.
+pub fn disk_totals() -> (u64, u64) needs { Kit } {
+    let (read, written) = (0u64, 0u64)
+    for properties in service_properties(c"IOBlockStorageDriver") {
+        let stats = as_dict(lookup(properties, c"Statistics"))
+        read += std.num.max(number_for(stats, c"Bytes (Read)") ?? 0, 0).to_u64()
+        written += std.num.max(number_for(stats, c"Bytes (Write)") ?? 0, 0).to_u64()
+        Kit.release(properties)
+    }
+    (read, written)
+}
+
+priv fn Sensors.new(cpu_brand: str) -> Sensors needs { Kit, std.sys.Clock } {
+    let token: i32 = 0
+    let registered = Kit.notify_register(c"com.apple.system.thermalpressurelevel", mut token) == 0
+    let gpu_name = ""
+    for properties in service_properties(c"IOAccelerator") {
+        if gpu_name.is_empty() {
+            gpu_name = as_text(lookup(properties, c"model")) ?? as_text(lookup(properties, c"IOClass")) ?? ""
+        }
+        Kit.release(properties)
+    }
+    let s = Sensors {
+        thermal_token: if registered { .Some(token) } else { .None },
+        gpu_name: if gpu_name.is_empty() { cpu_brand.clone() } else { gpu_name },
+        subscription: 0, channels: 0, sample: 0, sampled_at: 0,
+    }
+    let energy = channel_group(c"Energy Model", .None)
+    let gpu = channel_group(c"GPU Stats", .Some(c"GPU Performance States"))
+    let base = if energy != 0 { energy } else { gpu }
+    if base != 0 {
+        let wanted = Kit.dict_copy(0, Kit.dict_count(base) + 16, base)
+        if energy != 0 && gpu != 0 { Kit.merge(wanted, gpu, 0) }
+        s.subscription = Kit.subscribe(0, wanted, mut s.channels, 0, 0)
+        release(wanted)
+    }
+    release(energy)
+    release(gpu)
+    if s.subscription != 0 && s.channels != 0 {
+        s.sample = Kit.samples(s.subscription, s.channels, 0)
+        s.sampled_at = std.sys.Clock.now()
+    }
+    s
+}
+
+priv fn channel_group(group: std.ffi.CStr, subgroup: Option<std.ffi.CStr>) -> u64 needs { Kit } {
+    let name = Kit.string_new(0, group, UTF8)
+    let sub = if subgroup is .Some(text) { Kit.string_new(0, text, UTF8) } else { 0 }
+    let out = Kit.channels(name, sub, 0, 0, 0)
+    release(name)
+    release(sub)
+    out
+}
+
+/// Power use is an average since the previous call.
+pub fn Backend.hardware(mut b: Backend, cpu_brand: str) -> Hardware needs { Kit, std.sys.Clock } {
+    if b.sensors is .None { b.sensors = .Some(Sensors.new(cpu_brand)) }
+    let .Some(s) = std.mem.take(mut b.sensors) else { return Hardware {} }
+    let out = Hardware { battery: read_battery(), thermal: s.thermal() }
+    let (gpu, power) = s.sample_report()
+    out.gpu = match gpu {
+        .Some(util) => .Some(Gpu { name: s.gpu_name.clone(), util, source: "IOReport" })
+        .None => read_gpu(s.gpu_name)
+    }
+    let system = system_watts()
+    out.power = match move power {
+        .Some(p) => {
+            if p.total is .None && system is .Some(_) {
+                p.total = system
+                p.source = "SmartBattery+IOReport"
+            }
+            .Some(p)
+        }
+        .None => if system is .Some(_) { .Some(Power { total: system, source: "SmartBattery" }) } else { .None }
+    }
+    b.sensors = .Some(s)
+    out
+}
+
+priv fn Sensors.thermal(s: Sensors) -> Thermal needs { Kit } {
+    let .Some(token) = s.thermal_token else { return .Unknown }
+    let state: u64 = 0
+    if Kit.notify_state(token, mut state) != 0 { return .Unknown }
+    match state { 0 => .Nominal, 1 => .Fair, 2 => .Serious, _ => .Critical }
+}
+
+priv fn watts_above_zero(watts: f64) -> Option<f64> { if watts > 0.0005 { .Some(watts) } else { .None } }
+
+/// The share of time the GPU was busy, and power use by part.
+priv fn Sensors.sample_report(mut s: Sensors) -> (Option<f64>, Option<Power>) needs { Kit, std.sys.Clock } {
+    if s.sample == 0 { return (.None, .None) }
+    let now = std.sys.Clock.now()
+    let current = Kit.samples(s.subscription, s.channels, 0)
+    if current == 0 { return (.None, .None) }
+    let (before, dt) = (s.sample, (now - s.sampled_at).to_f64() / 1e9)
+    s.sample = current
+    s.sampled_at = now
+    let delta = if dt < 0.05 || dt > 30.0 { 0 } else { Kit.delta(before, current, 0) }
+    Kit.release(before)
+    if delta == 0 { return (.None, .None) }
+    defer Kit.release(delta)
+
+    let util: Option<f64> = .None
+    let (cpu, gpu, ane, dram) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let list = lookup(delta, c"IOReportChannels")
+    if list == 0 || Kit.type_of(list) != Kit.array_type() { return (.None, .None) }
+    for i in 0..Kit.array_count(list) {
+        let item = Kit.array_value(list, i)
+        if item == 0 { continue }
+        let .Some(name) = as_text(Kit.channel_name(item)) else { continue }
+        if name == "GPUPH" {
+            if busy_share(item) is .Some(share) { util = .Some(share) }
+            continue
+        }
+        let is_cpu = name.ends_with("CPU Energy")
+        let is_gpu = name == "GPU Energy" || (name == "GPU" && gpu == 0.0)
+        let is_ane = name.starts_with("ANE")
+        if !(is_cpu || is_gpu || is_ane || name.starts_with("DRAM")) { continue }
+        let raw = Kit.integer(item, 0)
+        if raw <= 0 { continue }
+        let unit = as_text(Kit.channel_unit(item)) ?? ""
+        let watts = raw.to_f64() / joule_parts(unit.trim()) / dt
+        if is_cpu { cpu += watts } else if is_gpu { gpu += watts } else if is_ane { ane += watts } else { dram += watts }
+    }
+    let power = Power {
+        cpu: watts_above_zero(cpu), gpu: watts_above_zero(gpu), ane: watts_above_zero(ane), dram: watts_above_zero(dram),
+        source: "IOReport",
+    }
+    if power.cpu is .Some(_) { power.total = .Some(cpu + gpu + ane + dram) }
+    if power.cpu is .None && power.gpu is .None && power.ane is .None && power.dram is .None { return (util, .None) }
+    (util, .Some(power))
+}
+
+priv fn joule_parts(unit: str) -> f64 {
+    if unit == "nJ" { 1e9 } else if unit == "uJ" || unit.ends_with("J") && unit.len() == 3 { 1e6 } else if unit == "J" { 1.0 } else { 1e3 }
+}
+
+priv fn busy_share(channel: u64) -> Option<f64> needs { Kit } {
+    let (total, active) = (0.0f64, 0.0f64)
+    for i in 0..Kit.state_count(channel) {
+        let time = std.num.max(Kit.state_time(channel, i), 0).to_f64()
+        let name = as_text(Kit.state_name(channel, i)) ?? ""
+        total += time
+        if !name.is_empty() && name != "OFF" && name != "IDLE" && name != "DOWN" { active += time }
+    }
+    if total > 0.0 { .Some(active / total * 100.0) } else { .None }
+}
+
+/// Used when IOReport has nothing to say.
+priv fn read_gpu(name: str) -> Option<Gpu> needs { Kit } {
+    let out: Option<Gpu> = .None
+    for properties in service_properties(c"IOAccelerator") {
+        let stats = as_dict(lookup(properties, c"PerformanceStatistics"))
+        let util = number_for(stats, c"Device Utilization %") ?? number_for(stats, c"GPU Activity(%)") ?? -1
+        if util >= 0 && out is .None {
+            let used = number_for(stats, c"In use system memory") ?? -1
+            out = .Some(Gpu {
+                name: name.clone(), util: std.num.min(util, 100).to_f64(),
+                mem_used: if used >= 0 { .Some(used.to_u64()) } else { .None }, source: "IOKit",
+            })
+        }
+        Kit.release(properties)
+    }
+    out
+}
+
+priv fn system_watts() -> Option<f64> needs { Kit } {
+    let out: Option<f64> = .None
+    for properties in service_properties(c"AppleSmartBattery") {
+        let load = number_for(as_dict(lookup(properties, c"PowerTelemetryData")), c"SystemLoad") ?? 0
+        if load > 0 && load < 500_000 {
+            out = .Some(load.to_f64() / 1000.0)
+        } else {
+            let volts = (number_for(properties, c"Voltage") ?? 0).to_f64() / 1000.0
+            let amps = (number_for(properties, c"InstantAmperage") ?? 0).to_f64() / 1000.0
+            let watts = std.f64.max(volts * amps, -volts * amps)
+            if watts > 0.1 && watts < 300.0 { out = .Some(watts) }
+        }
+        Kit.release(properties)
+    }
+    out
+}
+
+priv fn read_battery() -> Option<Battery> needs { Kit } {
+    let info = Kit.power_info()
+    if info == 0 { return .None }
+    defer Kit.release(info)
+    let list = Kit.power_list(info)
+    if list == 0 { return .None }
+    defer Kit.release(list)
+    for i in 0..Kit.array_count(list) {
+        let source = Kit.power_source(info, Kit.array_value(list, i))
+        let (now, max) = (number_for(source, c"Current Capacity") ?? 0, number_for(source, c"Max Capacity") ?? 0)
+        if max <= 0 { continue }
+        let flag = lookup(source, c"Is Charging")
+        let is_charging = flag != 0 && Kit.type_of(flag) == Kit.bool_type() && Kit.bool_value(flag) != 0
+        let state = as_text(lookup(source, c"Power Source State")) ?? ""
+        let pct = std.f64.clamp(now.to_f64() / max.to_f64() * 100.0, 0.0, 100.0)
+        return .Some(Battery { pct, is_charging, on_ac: is_charging || state == "AC Power" })
+    }
+    .None
+}

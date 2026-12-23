@@ -1,0 +1,136 @@
+/// The search language: `node cpu>5 mem>200m port:3000 -chrome`.
+namespace qtop
+
+@derive(Copy, Eq)
+pub enum Op { Gt, Ge, Lt, Le, Eq }
+
+priv fn Op.of(op: Op, a: f64, b: f64) -> bool {
+    match op {
+        .Gt => a > b
+        .Ge => a >= b
+        .Lt => a < b
+        .Le => a <= b
+        .Eq => std.f64.abs(a - b) < 0.05
+    }
+}
+
+pub enum Want {
+    Text(str)
+    Cpu(Op, f64)
+    Mem(Op, u64)
+    Disk(Op, f64)
+    AnyPort
+    Port(u16)
+    User(str)
+    Pid(u32)
+    Group(str)
+    State(str)
+}
+
+pub struct Term {
+    negated: bool
+    want: Want
+}
+
+pub struct Query {
+    terms: Vec<Term> = []
+    /// Malformed filters must not select an unrelated process.
+    error: Option<str> = .None
+}
+
+struct BadTerm { needs: str }
+
+pub fn Query.parse(input: str) -> Query {
+    let q = Query {}
+    for token in std.text.split_whitespace(input) {
+        let lower = std.text.ascii_lower_str(token)
+        let negated = lower.len() > 1 && (lower.starts_with("-") || lower.starts_with("!"))
+        try {
+            let want = parse_term(if negated { lower[1..].clone() } else { lower })?
+            q.terms.push(Term { negated, want })
+        } catch {
+            BadTerm { needs } => if q.error is .None { q.error = .Some("$token needs $needs") }
+        }
+    }
+    q
+}
+
+pub fn Query.wants_ports(q: Query) -> bool {
+    for t in q.terms { if t.want is .AnyPort | .Port(_) { return true } }
+    false
+}
+
+pub fn Query.matches(q: Query, p: Proc) -> bool { q.matches_group(p, "") }
+
+/// Like `matches`, but text also matches the name of the group the process is shown in.
+pub fn Query.matches_group(q: Query, p: Proc, group: str) -> bool {
+    if q.error is .Some(_) { return false }
+    for t in q.terms { if t.want.matches(p, group) == t.negated { return false } }
+    true
+}
+
+priv const SIGNS: [(str, Op); 6] = [(">=", .Ge), ("<=", .Le), (">", .Gt), ("<", .Lt), ("=", .Eq), (":", .Eq)]
+
+/// Splits `cpu>=5` into its operator and value. None when no operator follows the key.
+priv fn comparison(token: str, keys: [str]) -> Option<(Op, str)> {
+    for key in keys {
+        if !token.starts_with(key) { continue }
+        for (sign, op) in SIGNS {
+            if token[key.len()..].starts_with(sign) { return .Some((op, token[key.len() + sign.len()..].clone())) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_term(token: str) -> Want fails { BadTerm } {
+    if comparison(token, ["cpu"]) is .Some(found) {
+        let number = if found.1.ends_with("%") { found.1[..found.1.len() - 1].clone() } else { found.1.clone() }
+        let pct = std.num.parse_f64(number) ?? -1.0
+        if !(pct >= 0.0 && pct <= 100.0) { fail BadTerm { needs: "a percentage from 0 to 100, such as cpu>5" } }
+        return .Cpu(found.0, pct)
+    }
+    if comparison(token, ["mem", "ram"]) is .Some(found) {
+        let bytes = parse_size(found.1) ?? fail BadTerm { needs: "a size, such as mem>200m" }
+        return .Mem(found.0, bytes)
+    }
+    if comparison(token, ["disk", "io"]) is .Some(found) {
+        let bytes = parse_size(found.1) ?? fail BadTerm { needs: "a size, such as disk>1m" }
+        return .Disk(found.0, bytes.to_f64())
+    }
+    let at = token.find(":") ?? return .Text(token.clone())
+    let key: str = token[..at].clone()
+    let value: str = token[at + 1..].clone()
+    let named = one_of(key, ["user", "u", "group", "app", "state", "s"])
+    if named && value.is_empty() { fail BadTerm { needs: "a value after the colon" } }
+    if key == "port" {
+        if one_of(value, ["", "*", "any"]) { return .AnyPort }
+        return .Port(std.num.parse_u16(value) ?? fail BadTerm { needs: "a port number or *" })
+    }
+    if key == "has" && one_of(value, ["port", "ports"]) { return .AnyPort }
+    if key == "pid" { return .Pid(std.num.parse_u32(value) ?? fail BadTerm { needs: "a process ID" }) }
+    if key == "user" || key == "u" { return .User(value) }
+    if key == "group" || key == "app" { return .Group(value) }
+    if key == "state" || key == "s" { return .State(value) }
+    .Text(token.clone())
+}
+
+/// Whether `needle`, which is lowercase, occurs in `text` in any case.
+priv fn has(text: str, needle: str) -> bool { (try std.text.find_fold_from(text, needle, 0)).is_ok() }
+
+priv fn Want.matches(w: Want, p: Proc, group: str) -> bool {
+    match w {
+        .Text(q) => has(group, q) || has(p.name, q) || has(p.group, q) || has(p.summary, q) || has(p.cmdline, q)
+            || has(p.user, q) || "${p.pid}".contains(q)
+        // Unknown usage never satisfies a threshold.
+        .Cpu(op, v) => !p.restricted && op.of(p.cpu, v)
+        .Mem(op, v) => !p.restricted && (if op is .Eq { p.mem == v } else { op.of(p.mem.to_f64(), v.to_f64()) })
+        .Disk(op, v) => !p.restricted && op.of(p.disk(), v)
+        .AnyPort => !p.ports.is_empty()
+        .Port(port) => p.ports.any({ x => x.port == port })
+        .User(q) => has(p.user, q)
+        .Pid(pid) => p.pid == pid
+        .Group(q) => has(group, q) || has(p.group, q)
+        .State(q) => p.state.label().starts_with(q) || p.state.short().starts_with(q)
+    }
+}

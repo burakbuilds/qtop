@@ -1,0 +1,282 @@
+/// What `--json`, `--dump` and `--inspect` print.
+namespace qtop
+
+priv fn quote(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 32 || (c >= 127 && c < 160) { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// A comma, unless this is the first item of an object or a list.
+priv fn separate(mut out: str) {
+    if !(out.is_empty() || out.ends_with("{") || out.ends_with("[")) { out.push(",") }
+}
+
+/// Adds `"key":value`, where `value` is JSON already.
+priv fn put(mut out: str, key: str, value: str) {
+    separate(mut out)
+    out.push("\"$key\":$value")
+}
+
+priv fn open(mut out: str, key: str, bracket: str) {
+    separate(mut out)
+    out.push("\"$key\":$bracket")
+}
+
+priv fn number_or_null(value: Option<f64>, decimals: u64) -> str { if value is .Some(v) { fixed(v, decimals) } else { "null" } }
+
+priv fn put_ports(mut out: str, ports: Vec<Port>) {
+    open(mut out, "ports", "[")
+    for p in ports {
+        separate(mut out)
+        out.push("{\"port\":${p.port},\"proto\":\"${p.proto.label()}\"}")
+    }
+    out.push("]")
+}
+
+pub fn to_json(snap: Snapshot, limit: u64) -> str {
+    let o = "{"
+    put(mut o, "timestamp", "${snap.unix_secs}")
+    let host = snap.host
+    open(mut o, "host", "{")
+    put(mut o, "hostname", quote(host.hostname))
+    put(mut o, "os", "\"macOS\"")
+    put(mut o, "os_version", quote(host.os_version))
+    put(mut o, "cpu_brand", quote(host.cpu_brand))
+    put(mut o, "user", quote(host.user))
+    put(mut o, "uptime_secs", "${host.uptime_secs}")
+    put(mut o, "logical_cores", "${host.logical_cores}")
+    put(mut o, "physical_cores", "${host.physical_cores}")
+    o.push("}")
+
+    let cpu = snap.cpu
+    open(mut o, "cpu", "{")
+    put(mut o, "total_pct", fixed(cpu.total, 2))
+    put(mut o, "user_pct", fixed(cpu.user, 2))
+    put(mut o, "sys_pct", fixed(cpu.sys, 2))
+    put(mut o, "idle_pct", fixed(cpu.idle, 2))
+    put(mut o, "load_avg", "[${fixed(cpu.load[0], 2)},${fixed(cpu.load[1], 2)},${fixed(cpu.load[2], 2)}]")
+    open(mut o, "clusters", "[")
+    for c in cpu.clusters {
+        separate(mut o)
+        o.push("{")
+        put(mut o, "name", quote(c.name))
+        put(mut o, "label", quote(c.label))
+        put(mut o, "cores", "${c.count}")
+        put(mut o, "usage_pct", fixed(c.usage, 2))
+        o.push("}")
+    }
+    o.push("]")
+    put(mut o, "cores", "[${std.text.join([fixed(c, 1) for c in cpu.cores], ",")}]")
+    o.push("}")
+
+    let mem = snap.memory
+    open(mut o, "memory", "{")
+    put(mut o, "total_bytes", "${mem.total}")
+    put(mut o, "used_bytes", "${mem.used}")
+    put(mut o, "available_bytes", "${std.u64.saturating_sub(mem.total, mem.used)}")
+    put(mut o, "active_bytes", "${mem.active}")
+    put(mut o, "wired_bytes", "${mem.wired}")
+    put(mut o, "cached_bytes", "${mem.cached}")
+    put(mut o, "compressed_bytes", "${mem.compressed}")
+    put(mut o, "swap_total_bytes", "${mem.swap_total}")
+    put(mut o, "swap_used_bytes", "${mem.swap_used}")
+    put(mut o, "pressure", quote(mem.pressure.label()))
+    o.push("}")
+
+    open(mut o, "disk", "{")
+    put(mut o, "read_bps", fixed(snap.disk.in_bps, 1))
+    put(mut o, "write_bps", fixed(snap.disk.out_bps, 1))
+    put(mut o, "total_read_bytes", "${snap.disk.in_total}")
+    put(mut o, "total_write_bytes", "${snap.disk.out_total}")
+    o.push("}")
+
+    open(mut o, "net", "{")
+    put(mut o, "rx_bps", fixed(snap.net.in_bps, 1))
+    put(mut o, "tx_bps", fixed(snap.net.out_bps, 1))
+    put(mut o, "total_rx_bytes", "${snap.net.in_total}")
+    put(mut o, "total_tx_bytes", "${snap.net.out_total}")
+    open(mut o, "interfaces", "[")
+    for i in snap.interfaces {
+        separate(mut o)
+        o.push("{")
+        put(mut o, "name", quote(i.name))
+        put(mut o, "rx_bps", fixed(i.rx_bps, 1))
+        put(mut o, "tx_bps", fixed(i.tx_bps, 1))
+        // Those that are down are not sampled.
+        put(mut o, "up", "true")
+        put(mut o, "loopback", "${i.is_loopback}")
+        o.push("}")
+    }
+    o.push("]}")
+
+    if snap.hardware.gpu is .Some(gpu) {
+        open(mut o, "gpu", "{")
+        put(mut o, "name", quote(gpu.name))
+        put(mut o, "util_pct", fixed(gpu.util, 2))
+        put(mut o, "freq_mhz", "null")
+        put(mut o, "mem_used_bytes", if gpu.mem_used is .Some(v) { "$v" } else { "null" })
+        put(mut o, "mem_total_bytes", "null")
+        put(mut o, "temp_c", "null")
+        put(mut o, "source", quote(gpu.source))
+        o.push("}")
+    } else {
+        put(mut o, "gpu", "null")
+    }
+    if snap.hardware.power is .Some(power) {
+        open(mut o, "power", "{")
+        put(mut o, "cpu_w", number_or_null(power.cpu, 3))
+        put(mut o, "gpu_w", number_or_null(power.gpu, 3))
+        put(mut o, "ane_w", number_or_null(power.ane, 3))
+        put(mut o, "dram_w", number_or_null(power.dram, 3))
+        put(mut o, "total_w", number_or_null(power.total, 3))
+        put(mut o, "source", quote(power.source))
+        o.push("}")
+    } else {
+        put(mut o, "power", "null")
+    }
+    put(mut o, "thermal", quote(snap.hardware.thermal.label()))
+    if snap.hardware.battery is .Some(battery) {
+        open(mut o, "battery", "{")
+        put(mut o, "pct", fixed(battery.pct, 1))
+        put(mut o, "charging", "${battery.is_charging}")
+        put(mut o, "on_ac", "${battery.on_ac}")
+        o.push("}")
+    } else {
+        put(mut o, "battery", "null")
+    }
+
+    let meta = snap.meta
+    open(mut o, "meta", "{")
+    put(mut o, "sample_us", "${meta.sample_us}")
+    put(mut o, "self_pid", "${meta.self_pid}")
+    put(mut o, "self_rss_bytes", "${meta.self_mem}")
+    put(mut o, "self_cpu_pct", fixed(meta.self_cpu, 2))
+    put(mut o, "total_processes", "${meta.total}")
+    put(mut o, "total_threads", "${meta.threads}")
+    put(mut o, "running_processes", "${meta.running}")
+    put(mut o, "port_scan_fresh", "${meta.ports_fresh}")
+    o.push("}")
+
+    open(mut o, "processes", "[")
+    for i in 0..std.num.min(limit, snap.procs.len()) {
+        let p = snap.procs[i]
+        separate(mut o)
+        o.push("{")
+        put(mut o, "pid", "${p.pid}")
+        put(mut o, "ppid", "${p.ppid}")
+        put(mut o, "uid", "${p.uid}")
+        put(mut o, "user", quote(p.user))
+        put(mut o, "name", quote(p.name))
+        put(mut o, "group", quote(p.group))
+        put(mut o, "cmd_summary", quote(p.summary))
+        put(mut o, "state", quote(p.state.label()))
+        put(mut o, "restricted", "${p.restricted}")
+        let known = !p.restricted
+        put(mut o, "cpu_pct", if known { fixed(p.cpu, 2) } else { "null" })
+        put(mut o, "mem_bytes", if known { "${p.mem}" } else { "null" })
+        put(mut o, "mem_is_footprint", "${p.is_footprint}")
+        put(mut o, "rss_bytes", if known { "${p.rss}" } else { "null" })
+        put(mut o, "disk_read_bps", if known { fixed(p.read_bps, 1) } else { "null" })
+        put(mut o, "disk_write_bps", if known { fixed(p.write_bps, 1) } else { "null" })
+        put(mut o, "threads", if known { "${p.threads}" } else { "null" })
+        put_ports(mut o, p.ports)
+        o.push("}")
+    }
+    o.push("]}")
+    o
+}
+
+pub fn to_dump(snap: Snapshot, limit: u64) -> str {
+    let (host, meta, cpu, mem) = (snap.host.clone(), snap.meta, snap.cpu.clone(), snap.memory)
+    let lines: Vec<str> = []
+    lines.push("qtop dump · ${host.hostname} (macOS ${host.os_version}) · ${host.cpu_brand} · up ${fmt_duration(host.uptime_secs)} · sample ${fixed(meta.sample_us.to_f64() / 1000.0, 2)}ms · self ${fmt_bytes(meta.self_mem)} (${fmt_pct(meta.self_cpu)})")
+    let clusters = std.text.join([" ${c.label}:${fmt_pct(c.usage)}" for c in cpu.clusters], "")
+    lines.push("CPU  : ${pad_start(fmt_pct(cpu.total), 5)} (usr ${pad_start(fmt_pct(cpu.user), 4)} sys ${pad_start(fmt_pct(cpu.sys), 4)})$clusters · load ${fixed(cpu.load[0], 2)} ${fixed(cpu.load[1], 2)} ${fixed(cpu.load[2], 2)} · ${meta.total} procs (${meta.running} run, ${meta.threads} thr)")
+    lines.push("MEM  : ${fmt_bytes_gb(mem.used)} / ${fmt_bytes_gb(mem.total)} (${fmt_pct(mem.used_pct())}) · active ${fmt_bytes(mem.active)} · wired ${fmt_bytes(mem.wired)} · cached ${fmt_bytes(mem.cached)} · cmprs ${fmt_bytes(mem.compressed)} · swap ${fmt_bytes(mem.swap_used)}/${fmt_bytes(mem.swap_total)} · pressure: ${mem.pressure.label()}")
+    lines.push("IO   : disk R ${fmt_rate(snap.disk.in_bps)} W ${fmt_rate(snap.disk.out_bps)} · net ↓ ${fmt_rate(snap.net.in_bps)} ↑ ${fmt_rate(snap.net.out_bps)}")
+    lines.push(if snap.hardware.gpu is .Some(gpu) { "GPU  : ${fmt_pct(gpu.util)} (${gpu.name}) [${gpu.source}]" } else { "GPU  : unavailable" })
+    let thermal = snap.hardware.thermal.label()
+    if snap.hardware.power is .Some(p) {
+        let line = "PWR  :"
+        if p.total is .Some(w) { line.push(" total ${fixed(w, 2)}W") }
+        for (name, watts) in [("cpu", p.cpu), ("gpu", p.gpu), ("ane", p.ane), ("dram", p.dram)] {
+            if watts is .Some(w) { line.push(" · $name ${fixed(w, 2)}W") }
+        }
+        lines.push("$line · thermal: $thermal [${p.source}]")
+    } else {
+        lines.push("PWR  : unavailable · thermal: $thermal")
+    }
+    if snap.hardware.battery is .Some(b) {
+        lines.push("BAT  : ${fixed(b.pct, 0)}% (${if b.is_charging { "charging" } else if b.on_ac { "AC" } else { "battery" }})")
+    }
+    let listening: u64 = 0
+    for p in snap.procs { if !p.ports.is_empty() { listening += 1 } }
+    lines.push("PORTS: $listening listening processes")
+    lines.push("")
+    lines.push("  PID  GROUP                  CPU%     MEM   DISK     PORTS           CMD")
+    for i in 0..std.num.min(limit, snap.procs.len()) {
+        let p = snap.procs[i]
+        let (share, size, disk) = if p.restricted { ("–", "–", "–") } else { (fmt_pct(p.cpu), fmt_bytes(p.mem), fmt_rate_compact(p.disk())) }
+        let group = pad_end(truncate_ellipsis(printable(p.group), 20), 20)
+        let ports = pad_end(truncate_ellipsis(fmt_ports(p.ports, 3), 14), 14)
+        lines.push("${pad_start("${p.pid}", 5)}  $group ${pad_start(share, 6)} ${pad_start(size, 7)} ${pad_start(disk, 6)}  $ports  ${truncate_ellipsis(printable(p.summary), 48)}")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn detail_text(p: Proc, d: Detail) -> str {
+    let usage = if p.restricted { "usage needs elevated access" } else { "mem ${fmt_bytes(d.mem)} · cpu ${fmt_pct(p.cpu)}" }
+    let threads = if p.restricted { "unknown" } else { "${p.threads}" }
+    let fds = if d.open_fds is .Some(n) { "$n" } else { "unknown" }
+    let ports = std.text.join(["${x.proto.label()} ${x.addr}:${x.port}" for x in d.ports], ", ")
+    let parents = std.text.join(["$name($pid)" for (pid, name) in d.parents], " ← ")
+    let lines = [
+        "PID ${p.pid} (${p.name}) — ${p.user} · $usage"
+        "  group : ${p.group}"
+        "  state : ${p.state.label()}  threads: $threads  fds: $fds"
+        "  cwd   : ${d.cwd ?? "(unavailable)"}"
+        "  exe   : ${p.exe}"
+        "  cmd   : ${p.cmdline}"
+        "  ports : ${if ports.is_empty() { "none" } else { ports }}"
+        "  tree  : ${if parents.is_empty() { "none" } else { parents }}"
+    ]
+    std.text.join([printable(line) for line in lines], "\n")
+}
+
+/// The project and agent views of `--json` and `--dump`.
+pub fn groups_text(snap: Snapshot, rows: Vec<Row>, view: View, json: bool, limit: u64) -> str {
+    let kind = if view is .Agents { "agents" } else { "projects" }
+    let o = if json { "{\"$kind\":[" } else { "   CPU    MEMORY       DISK/S    PROCS   ${std.text.ascii_upper_str(kind)} / PIDS" }
+    for i in 0..std.num.min(limit, rows.len()) {
+        let r = rows[i]
+        let pids = "[${std.text.join(["$pid" for pid in r.pids], ", ")}]"
+        if !json {
+            o.push("\n${pad_start(fmt_pct(r.cpu ?? 0.0), 6)}  ${pad_start(fmt_bytes(r.mem ?? 0), 8)}  ${pad_start(fmt_rate_compact(r.disk ?? 0.0), 11)}  ${pad_start("${r.pids.len()}", 7)}   ${printable(r.name)}  $pids")
+            continue
+        }
+        let group = snap.groups[snap.groups.find_index({ g => r.id == RowId.Dev(g.key.clone()) }) ?? continue]
+        separate(mut o)
+        o.push("{")
+        put(mut o, "name", quote(r.name))
+        put(mut o, "folder", if group.folder is .Some(path) { quote(path) } else { "null" })
+        put(mut o, "root_pid", if group.root is .Some(pid) { "$pid" } else { "null" })
+        put(mut o, "cpu_pct", number_or_null(r.cpu, 3))
+        put(mut o, "mem_bytes", if r.mem is .Some(v) { "$v" } else { "null" })
+        put(mut o, "disk_bps", fixed(r.disk ?? 0.0, 1))
+        put(mut o, "pids", pids)
+        put_ports(mut o, r.ports)
+        o.push("}")
+    }
+    if json { o.push("]}") }
+    o
+}

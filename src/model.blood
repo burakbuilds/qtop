@@ -1,0 +1,246 @@
+/// What a sample of the machine looks like. The sampler updates one `Snapshot` in place, so a
+/// process keeps its record, and the text in it, for as long as it runs.
+namespace qtop
+
+@derive(Copy, Eq)
+pub enum Proto { Tcp, Udp }
+
+pub fn Proto.label(p: Proto) -> str { if p is .Tcp { "tcp" } else { "udp" } }
+
+@derive(Eq)
+pub struct Port {
+    port: u16
+    proto: Proto
+    addr: str
+}
+
+@derive(Copy, Eq)
+pub enum State { Running, Sleeping, Idle, Stopped, Zombie, Unknown }
+
+pub fn State.label(s: State) -> str {
+    match s {
+        .Running => "running"
+        .Sleeping => "sleeping"
+        .Idle => "idle"
+        .Stopped => "stopped"
+        .Zombie => "zombie"
+        .Unknown => "unknown"
+    }
+}
+
+pub fn State.short(s: State) -> str {
+    match s {
+        .Running => "run"
+        .Sleeping => "slp"
+        .Idle => "idl"
+        .Stopped => "stp"
+        .Zombie => "zmb"
+        .Unknown => "?"
+    }
+}
+
+/// CPU time and bytes read and written so far.
+@derive(Copy)
+pub struct Usage {
+    cpu_ns: u64
+    read: u64
+    written: u64
+}
+
+pub struct Proc {
+    pid: u32
+    /// Distinguishes this process from a later one that reuses its PID.
+    start_id: u64
+    /// The OS withheld resource usage. CPU, memory, disk and thread values are unknown, not zero.
+    restricted: bool = false
+    ppid: u32
+    uid: u32
+    is_mine: bool
+    state: State = .Unknown
+    /// Share of the whole machine, from 0 to 100. The interactive view averages it.
+    cpu: f64 = 0.0
+    mem: u64 = 0
+    is_footprint: bool = false
+    rss: u64 = 0
+    read_bps: f64 = 0.0
+    write_bps: f64 = 0.0
+    threads: u32 = 0
+    start_secs: u64
+    ports: Vec<Port> = []
+    /// The app this OS helper works for, such as the one showing a web page.
+    owner: Option<u32> = .None
+    user: str = ""
+    name: str = ""
+    group: str = ""
+    exe: str = ""
+    cmdline: str = ""
+    summary: str = ""
+    /// The last readable usage, to work out rates.
+    usage: Option<Usage> = .None
+    average: Option<f64> = .None
+    track: Track = Track {}
+    exec_id: u32 = 0
+    comm: [u8; 16]
+    /// The tick that last saw it running.
+    seen_at: u64 = 0
+}
+
+pub fn Proc.disk(p: Proc) -> f64 { p.read_bps + p.write_bps }
+
+pub struct Host {
+    hostname: str = ""
+    os_version: str = ""
+    cpu_brand: str = ""
+    user: str = ""
+    uptime_secs: u64 = 0
+    logical_cores: u32 = 1
+    physical_cores: u32 = 1
+}
+
+pub struct Cluster {
+    name: str
+    label: str
+    count: u32
+    usage: f64 = 0.0
+}
+
+pub struct Cpu {
+    total: f64 = 0.0
+    user: f64 = 0.0
+    sys: f64 = 0.0
+    idle: f64 = 100.0
+    /// Part of the total that was used by processes that have exited since.
+    exited: f64 = 0.0
+    load: [f64; 3] = [0.0; 3]
+    cores: Vec<f64> = []
+    clusters: Vec<Cluster> = []
+}
+
+@derive(Copy, Eq)
+pub enum Pressure { Normal, Warning, Critical }
+
+pub fn Pressure.label(p: Pressure) -> str {
+    match p { .Normal => "normal", .Warning => "warn", .Critical => "critical" }
+}
+
+@derive(Copy)
+pub struct Memory {
+    total: u64 = 0
+    used: u64 = 0
+    active: u64 = 0
+    wired: u64 = 0
+    cached: u64 = 0
+    compressed: u64 = 0
+    swap_total: u64 = 0
+    swap_used: u64 = 0
+    pressure: Pressure = .Normal
+}
+
+pub fn Memory.used_pct(m: Memory) -> f64 {
+    if m.total == 0 { 0.0 } else { m.used.to_f64() / m.total.to_f64() * 100.0 }
+}
+
+/// Bytes per second in each direction, and totals since the machine started.
+@derive(Copy)
+pub struct Flow {
+    in_bps: f64 = 0.0
+    out_bps: f64 = 0.0
+    in_total: u64 = 0
+    out_total: u64 = 0
+}
+
+pub struct Interface {
+    name: str
+    rx_bps: f64
+    tx_bps: f64
+    is_loopback: bool
+}
+
+pub struct Gpu {
+    name: str
+    util: f64
+    mem_used: Option<u64> = .None
+    source: str
+}
+
+pub struct Power {
+    cpu: Option<f64> = .None
+    gpu: Option<f64> = .None
+    ane: Option<f64> = .None
+    dram: Option<f64> = .None
+    total: Option<f64> = .None
+    source: str
+}
+
+@derive(Copy, Eq)
+pub enum Thermal { Unknown, Nominal, Fair, Serious, Critical }
+
+pub fn Thermal.label(t: Thermal) -> str {
+    match t { .Unknown => "unknown", .Nominal => "nominal", .Fair => "warm", .Serious => "hot", .Critical => "critical" }
+}
+
+@derive(Copy)
+pub struct Battery {
+    pct: f64
+    is_charging: bool
+    on_ac: bool
+}
+
+/// Slow to read and rarely shown, so it is not part of every sample.
+pub struct Hardware {
+    gpu: Option<Gpu> = .None
+    power: Option<Power> = .None
+    thermal: Thermal = .Unknown
+    battery: Option<Battery> = .None
+}
+
+@derive(Copy)
+pub struct Meta {
+    sample_us: u64 = 0
+    self_pid: u32 = 0
+    self_mem: u64 = 0
+    self_cpu: f64 = 0.0
+    total: u64 = 0
+    threads: u32 = 0
+    running: u64 = 0
+    ports_fresh: bool = false
+    /// Rates compare two samples, so in the first one they are all zero.
+    first: bool = true
+}
+
+/// A project or coding agent session and the processes that belong to it.
+pub struct Group {
+    key: str
+    name: str
+    folder: Option<str> = .None
+    root: Option<u32> = .None
+    pids: Vec<u32> = []
+}
+
+pub struct Snapshot {
+    unix_secs: u64 = 0
+    host: Host = Host {}
+    cpu: Cpu = Cpu {}
+    memory: Memory = Memory {}
+    disk: Flow = Flow {}
+    net: Flow = Flow {}
+    interfaces: Vec<Interface> = []
+    hardware: Hardware = Hardware {}
+    procs: Vec<Proc> = []
+    /// Where each PID is in `procs`.
+    index: Map<u32, u64> = Map.new()
+    groups: Vec<Group> = []
+    meta: Meta = Meta {}
+}
+
+pub struct Detail {
+    pid: u32
+    cwd: Option<str> = .None
+    ports: Vec<Port> = []
+    open_fds: Option<u64> = .None
+    parents: Vec<(u32, str)> = []
+    mem: u64 = 0
+}
+
+/// Where the process with this PID is in `procs`.
+pub fn Snapshot.find(s: Snapshot, pid: u32) -> Option<u64> { s.index.get_cloned(pid) }

@@ -1,0 +1,315 @@
+/// Turns a snapshot into the rows of the list.
+namespace qtop
+
+pub const DEVICE: str = "Mac"
+priv const SYSTEM_NAME: str = "macOS"
+priv const SYSTEM_KEY: str = "system:"
+priv const VIRTUAL_MACHINES: str = "Virtual machines"
+
+@derive(Copy, Eq)
+pub enum View { Apps, Flat, Tree, Projects, Agents }
+
+/// Whether this view groups the work of a developer.
+pub fn View.is_dev(v: View) -> bool { v is .Projects | .Agents }
+
+pub fn View.next(v: View) -> View {
+    match v { .Apps => .Flat, .Flat => .Tree, .Tree => .Projects, .Projects => .Agents, .Agents => .Apps }
+}
+
+@derive(Copy, Eq)
+pub enum Sort { Cpu, Mem, Disk, Pid, Name, Ports }
+
+@derive(Eq, Hash)
+pub enum RowId {
+    App(str)
+    Dev(str)
+    Pid(u32)
+    Link(str)
+}
+
+/// A reading of None means macOS does not let us see it.
+pub struct Row {
+    id: RowId
+    name: str
+    prefix: str = ""
+    pids: Vec<u32> = []
+    /// Part of macOS, so it cannot be quit from here.
+    system: bool = false
+    cpu: Option<f64> = .None
+    mem: Option<u64> = .None
+    disk: Option<f64> = .None
+    net_in: f64 = 0.0
+    net_out: f64 = 0.0
+    /// Device names, such as `en0`, behind a connection.
+    devices: Vec<str> = []
+    ports: Vec<Port> = []
+}
+
+pub struct RowOptions {
+    view: View
+    scope: Option<str> = .None
+    ports_only: bool = false
+    sort: Sort
+    desc: bool = true
+}
+
+pub fn build_rows(snap: Snapshot, query: Query, opts: RowOptions) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if opts.scope is .Some(scope) {
+        if opts.view.is_dev() {
+            let at = snap.groups.find_index({ g => g.key == scope }) ?? return []
+            let group = snap.groups[at].name.clone()
+            for p in snap.procs {
+                if snap.groups[at].pids.contains(p.pid) && query.matches_group(p, group) { rows.push(process_row(p, "")) }
+            }
+        } else {
+            for p in snap.procs { if app_key(p) == scope && query.matches(p) { rows.push(process_row(p, "")) } }
+        }
+    } else {
+        match opts.view {
+            // An app is shown whole when any of its processes match, so that
+            // quitting it always means what the row says.
+            .Projects | .Agents => rows = dev_rows(snap, opts.view, query)
+            .Apps => rows = app_rows(snap, query)
+            .Flat => for p in snap.procs { if query.matches(p) { rows.push(process_row(p, "")) } }
+            // Branches are built from visible processes so that hidden parents leave no loose lines.
+            .Tree => return tree_rows(snap, query, opts)
+        }
+    }
+    if opts.ports_only { rows.retain { r => !r.ports.is_empty() } }
+    let (sort, desc) = (opts.sort, opts.desc)
+    rows.sort_unstable_by { a, b => compare_rows(a, b, sort, desc) }
+    rows
+}
+
+pub fn then(first: Ordering, second: Ordering) -> Ordering { if first is .Equal { second } else { first } }
+
+pub fn reverse_if(o: Ordering, on: bool) -> Ordering {
+    if !on { return o }
+    match o { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+}
+
+priv fn first_pid(r: Row) -> u32 { if r.pids.is_empty() { 0 } else { r.pids[0] } }
+
+priv fn compare_names(a: str, b: str) -> Ordering { std.text.cmp(std.text.lower(a), std.text.lower(b)) }
+
+priv fn compare_rows(a: Row, b: Row, sort: Sort, desc: bool) -> Ordering {
+    let mem = compare(if a.mem is .Some(v) { v.to_f64() } else { -1.0 }, if b.mem is .Some(v) { v.to_f64() } else { -1.0 })
+    let order = match sort {
+        .Cpu => then(compare(a.cpu ?? -1.0, b.cpu ?? -1.0), mem)
+        .Mem => mem
+        .Disk => compare(a.disk ?? -1.0, b.disk ?? -1.0)
+        .Ports => a.ports.len().cmp(b.ports.len())
+        .Name => compare_names(b.name, a.name)
+        .Pid => first_pid(a).cmp(first_pid(b))
+    }
+    let order = reverse_if(order, desc)
+    if order is .Equal { then(compare_names(a.name, b.name), first_pid(a).cmp(first_pid(b))) } else { order }
+}
+
+pub fn compare_procs(a: Proc, b: Proc, sort: Sort, desc: bool) -> Ordering {
+    let cpu = compare(a.cpu, b.cpu)
+    let order = match sort {
+        .Cpu => then(cpu, then(a.mem.cmp(b.mem), b.pid.cmp(a.pid)))
+        .Mem => then(a.mem.cmp(b.mem), then(cpu, b.pid.cmp(a.pid)))
+        .Disk => then(compare(a.disk(), b.disk()), cpu)
+        .Pid => a.pid.cmp(b.pid)
+        .Name => then(std.text.cmp(std.text.ascii_lower_str(b.name), std.text.ascii_lower_str(a.name)), a.pid.cmp(b.pid))
+        .Ports => then(a.ports.len().cmp(b.ports.len()), then(lowest_port(b).cmp(lowest_port(a)), cpu))
+    }
+    then(reverse_if(order, desc), a.pid.cmp(b.pid))
+}
+
+priv fn lowest_port(p: Proc) -> u16 { if p.ports.is_empty() { std.u16.MAX } else { p.ports[0].port } }
+
+/// The project of a script that a local package installed.
+/// Identically named folders in different workspaces stay apart.
+pub fn node_project(p: Proc) -> Option<str> {
+    if !(p.name == "node" || p.name == "bun") || !std.text.eq_ignore_ascii_case(p.group, p.name) { return .None }
+    let words = std.text.split_whitespace(p.cmdline)
+    if words.len() < 2 { return .None }
+    let at = words[1].find("/node_modules/") ?? return .None
+    let root: str = words[1][..at].clone()
+    let bare = words[1].len() == at + "/node_modules/".len()
+    if bare || !root.starts_with("/") || root.ends_with("/lib") || root.contains("/.npm/") { .None } else { .Some(root) }
+}
+
+priv fn is_system(p: Proc) -> bool {
+    if !p.is_mine && (p.restricted || p.uid < 500) { return true }
+    // Helpers with an owner work for an app, and so do web pages even when we cannot tell which one.
+    is_system_path(p.exe) && p.owner is .None && !p.exe.contains("/WebKit.framework/")
+}
+
+pub fn app_key(p: Proc) -> str {
+    if is_system(p) { return SYSTEM_KEY }
+    if node_project(p) is .Some(path) { "project:$path" } else { std.text.lower(p.group) }
+}
+
+pub fn sum_ports(mut into: Vec<Port>, from: Vec<Port>) {
+    for port in from { if !into.contains(port) { into.push(port.clone()) } }
+}
+
+struct AppSum {
+    key: str
+    members: Vec<u64> = []
+    known: u64 = 0
+    cpu: f64 = 0.0
+    mem: u64 = 0
+    disk: f64 = 0.0
+    ports: Vec<Port> = []
+    shown: bool = false
+}
+
+pub fn app_rows(snap: Snapshot, query: Query) -> Vec<Row> {
+    let index: Map<str, u64> = Map.new()
+    let apps: Vec<AppSum> = []
+    for i in 0..snap.procs.len() {
+        let p = snap.procs[i]
+        let key = app_key(p)
+        let at = index.get(key) ?? {
+            index.insert(key.clone(), apps.len())
+            apps.push(AppSum { key })
+            apps.len() - 1
+        }
+        apps[at].members.push(i)
+        apps[at].shown = apps[at].shown || query.matches(p)
+        sum_ports(mut apps[at].ports, p.ports)
+        if p.restricted { continue }
+        apps[at].known += 1
+        apps[at].cpu += p.cpu
+        apps[at].mem += p.mem
+        apps[at].disk += p.disk()
+    }
+
+    let others: f64 = 0.0
+    for a in apps { if a.key != SYSTEM_KEY { others += a.cpu } }
+    let rows: Vec<Row> = Vec.with_capacity(apps.len())
+    for a in mut apps {
+        if !a.shown { continue }
+        let system = a.key == SYSTEM_KEY
+        // A partial sum would pass for the whole, so hide it when much is missing.
+        let visible = a.known > 0 && (!system || a.known == a.members.len())
+        // Whatever no app accounts for was used by the system. This also covers
+        // system processes whose usage we are not allowed to read.
+        let cpu = if system && !visible { std.f64.max(snap.cpu.total - snap.cpu.exited - others, a.cpu) } else { a.cpu }
+        a.members.sort_unstable_by { x, y => compare_procs(snap.procs[x], snap.procs[y], .Cpu, true) }
+        sort_ports(mut a.ports)
+        let first = snap.procs[a.members[0]]
+        rows.push(Row {
+            id: .App(a.key.clone())
+            name: if system { SYSTEM_NAME } else if node_project(first) is .Some(path) { basename(path) } else { first.group.clone() }
+            pids: [snap.procs[i].pid for i in a.members]
+            system
+            cpu: if system || visible { .Some(cpu) } else { .None }
+            mem: if visible { .Some(a.mem) } else { .None }
+            disk: if visible { .Some(a.disk) } else { .None }
+            ports: std.mem.take(mut a.ports)
+        })
+    }
+    rows
+}
+
+priv const NAMED_BY_COMMAND: [str; 10] = ["node", "bun", "deno", "python", "python3", "ruby", "java", "npm", "pnpm", "cargo"]
+
+/// Runtimes are named after what they run.
+pub fn process_name(p: Proc) -> str {
+    let runtime = one_of(p.name, NAMED_BY_COMMAND) || p.name.starts_with("python3.")
+    if runtime && !p.summary.is_empty() { p.summary.clone() } else { p.name.clone() }
+}
+
+priv fn process_row(p: Proc, prefix: str) -> Row {
+    Row {
+        id: .Pid(p.pid)
+        name: process_name(p)
+        prefix: prefix.clone()
+        pids: [p.pid]
+        system: is_system(p)
+        cpu: if p.restricted { .None } else { .Some(p.cpu) }
+        mem: if p.restricted { .None } else { .Some(p.mem) }
+        disk: if p.restricted { .None } else { .Some(p.disk()) }
+        ports: p.ports.clone()
+    }
+}
+
+/// Network connections. Virtual ones of the same kind share a row, because
+/// macOS keeps several of them around even when none is in use.
+pub fn link_rows(snap: Snapshot) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    // Traffic of a virtual machine shows up on its own device and on the bridge
+    // that device is plugged into, so count those two apart.
+    let plugged_in: f64 = 0.0
+    let plugged_out: f64 = 0.0
+    for i in snap.interfaces {
+        if i.is_loopback { continue }
+        let (name, shared) = describe_link(i.name)
+        let id = RowId.Link(if shared { name.clone() } else { i.name.clone() })
+        let plugged = i.name.starts_with("vmenet")
+        if plugged {
+            plugged_in += i.rx_bps
+            plugged_out += i.tx_bps
+        }
+        let at = rows.find_index({ r => r.id == id }) ?? {
+            rows.push(Row { id, name })
+            rows.len() - 1
+        }
+        rows[at].devices.push(i.name.clone())
+        if !plugged {
+            rows[at].net_in += i.rx_bps
+            rows[at].net_out += i.tx_bps
+        }
+    }
+    for r in mut rows {
+        if r.name != VIRTUAL_MACHINES { continue }
+        r.net_in = std.f64.max(r.net_in, plugged_in)
+        r.net_out = std.f64.max(r.net_out, plugged_out)
+    }
+    rows
+}
+
+/// A plain description of a connection such as `en0` or `utun3`, and whether
+/// all connections of that kind belong together.
+priv fn describe_link(name: str) -> (str, bool) {
+    if starts_with_any(name, ["utun", "tun", "tap", "wg", "ppp", "ipsec"]) { ("VPN or tunnel", true) }
+    else if starts_with_any(name, ["awdl", "llw"]) { ("AirDrop and AirPlay", true) }
+    else if starts_with_any(name, ["bridge", "vmenet", "vmnet"]) { (VIRTUAL_MACHINES, true) }
+    else if name.starts_with("en") { ("Wi-Fi or Ethernet", false) }
+    else { ("Network", false) }
+}
+
+struct Branch { at: u64, prefix: str, below: str }
+
+priv fn tree_rows(snap: Snapshot, query: Query, opts: RowOptions) -> Vec<Row> {
+    let index: Map<u32, u64> = Map.new()
+    let order: Vec<u64> = []
+    for i in 0..snap.procs.len() {
+        let p = snap.procs[i]
+        if (opts.ports_only && p.ports.is_empty()) || !query.matches(p) { continue }
+        index.insert(p.pid, i)
+        order.push(i)
+    }
+    // Sorted last to first: pushed in this order, a stack gives them back in the right one.
+    let (sort, desc) = (opts.sort, opts.desc)
+    order.sort_unstable_by { a, b => compare_procs(snap.procs[b], snap.procs[a], sort, desc) }
+    let children: Map<u32, Vec<u64>> = Map.new()
+    let stack: Vec<Branch> = []
+    for i in order {
+        let p = snap.procs[i]
+        if p.ppid == 0 || p.ppid == p.pid || !index.contains(p.ppid) {
+            stack.push(Branch { at: i, prefix: "", below: "" })
+            continue
+        }
+        children.push_entry(p.ppid, i)
+    }
+    let rows: Vec<Row> = Vec.with_capacity(order.len())
+    while stack.try_pop() is .Some(b) {
+        let p = snap.procs[b.at]
+        rows.push(process_row(p, b.prefix))
+        let kids = children.remove(p.pid) ?? continue
+        for n in 0..kids.len() {
+            // The first one in the list is drawn last.
+            let (line, rest) = if n == 0 { ("└─ ", "   ") } else { ("├─ ", "│  ") }
+            stack.push(Branch { at: kids[n], prefix: "${b.below}$line", below: "${b.below}$rest" })
+        }
+    }
+    rows
+}

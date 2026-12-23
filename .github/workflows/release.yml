@@ -9,42 +9,26 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      matrix:
-        include:
-          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
-          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x64 }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x64 }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-arm64 }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64 }
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check that the tag matches Cargo.toml
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
-      - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-        env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
-      - name: Package
+      - name: Check that the tag matches the version
         run: |
-          mkdir out
-          cp README.md LICENSE out/
-          cd out
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp ../target/${{ matrix.target }}/release/qtop.exe .
-            7z a ../qtop-${{ matrix.name }}.zip .
-          else
-            cp ../target/${{ matrix.target }}/release/qtop .
-            tar czf ../qtop-${{ matrix.name }}.tar.gz qtop README.md LICENSE
-          fi
+          grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+          grep -q "VERSION: str = \"${GITHUB_REF_NAME#v}\"" src/cli.blood
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/blood.sh" https://raw.githubusercontent.com/anomalyco/blood/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh
+          sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+      - run: blood build --release -o dist/qtop
+      - run: python3 tests/snapshots.py
+      - run: tar czf qtop-macos-arm64.tar.gz -C dist qtop -C .. README.md LICENSE
       - uses: actions/upload-artifact@v7
         with:
-          name: qtop-${{ matrix.name }}
-          path: qtop-${{ matrix.name }}.*
+          name: qtop-macos-arm64
+          path: qtop-macos-arm64.tar.gz
 
   publish:
     needs: build

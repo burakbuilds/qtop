@@ -1,0 +1,19 @@
+/// `qtop`: a system monitor for the terminal on macOS.
+Package {
+    name: "qtop"
+    version: "0.2.0"
+    entry: "qtop.main"
+    src: "src"
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "proc_*", "sysctl", "sysctlbyname", "mach_*", "host_*", "vm_deallocate", "getloadavg", "getpwuid", "getuid",
+            "getpriority", "gethostname", "__error", "notify_*", "responsibility_get_pid_responsible_for_pid",
+            "CF*", "IO*", "memcpy", "memset", "strlcpy",
+        ]
+        macos: Link { libs: ["IOReport"], frameworks: ["CoreFoundation", "IOKit"] }
+    }
+}

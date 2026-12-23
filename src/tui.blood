@@ -1,0 +1,172 @@
+/// The loop of the interactive view. One thread takes samples, draws and answers keys: a sample
+/// takes a few milliseconds, and the time in between is spent waiting for input.
+namespace qtop
+
+/// Long enough to measure rates, short enough to go unnoticed.
+priv const SECOND_SAMPLE_NS: u64 = 120_000_000
+priv const TOAST_NS: u64 = 4_000_000_000
+
+pub bundle Terminal = { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+
+pub fn run_tui(cli: Cli) -> u8 needs { Terminal, Darwin, Kit, std.sys.Host } {
+    // Show the list right away. Rates need a second sample, which follows shortly.
+    let snap = Snapshot {}
+    let b = Backend.new(mut snap)
+    b.sample(mut snap, false)
+    if cli.view.is_dev() { collect_groups(mut snap) }
+    let app = App.new(move snap, cli, std.sys.Env.var("HOME") ?? "")
+
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: true, kitty: false, probes: false })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("qtop: the interactive view needs a terminal (try --dump or --json)")
+        return 1
+    }
+    let size = host.size()
+    let depth = std.sys.Env.var("COLORTERM") ?? ""
+    let canvas = Canvas.new(terminal.caps_from_env(), size.ws_col, size.ws_row, depth == "truecolor" || depth == "24bit")
+    let due = host.now() + SECOND_SAMPLE_NS
+    let toast_ends: u64 = 0
+    let inspected: Option<u32> = .None
+    let had_system = false
+    let dirty = true
+    let frame: u64 = 0
+    let input: [u8; 1024] = [0; 1024]
+    loop {
+        // What the last key asked for.
+        for task in std.mem.take(mut app.todo) {
+            match task {
+                .Act(order) => {
+                    app.say(carry_out(mut b, order))
+                    due = host.now()
+                }
+                .Copy(text) => app.say(copy(text))
+                .Sample => due = host.now()
+                .Groups => {
+                    collect_groups(mut app.snap)
+                    app.rebuild_rows()
+                }
+            }
+            dirty = true
+        }
+        if app.toast_is_new {
+            app.toast_is_new = false
+            toast_ends = host.now() + TOAST_NS
+        }
+        if toast_ends != 0 && host.now() >= toast_ends {
+            app.toast = .None
+            toast_ends = 0
+            dirty = true
+        }
+
+        if !app.frozen && host.now() >= due {
+            b.sample(mut app.snap, app.wants_ports())
+            due = host.now() + app.interval_ms * 1_000_000
+            if app.view.is_dev() { collect_groups(mut app.snap) }
+            if app.system is .Some(_) { app.snap.hardware = b.hardware(app.snap.host.cpu_brand) }
+            app.receive()
+            inspected = .None
+            dirty = true
+        }
+
+        if dirty {
+            app.fit_to(canvas.width(), canvas.height())
+            let target = app.inspected()
+            if target != inspected {
+                inspected = target
+                app.detail = if target is .Some(pid) { b.inspect(app.snap, pid) } else { .None }
+            }
+            if app.system is .Some(_) && !had_system { app.snap.hardware = b.hardware(app.snap.host.cpu_brand) }
+            had_system = app.system is .Some(_)
+            paint(mut canvas, mut app)
+            frame += 1
+            let bytes = canvas.screen.present(frame)
+            if !host.show(mut canvas.screen, bytes) { break }
+            dirty = false
+        }
+
+        let wake: u64 = if app.frozen { 0 } else { due }
+        if toast_ends != 0 && (wake == 0 || toast_ends < wake) { wake = toast_ends }
+        let got = host.read(canvas.screen.wait_deadline(wake), mut input)
+        if got < 0 { break }
+        canvas.screen.keys_from_host(host)
+        let interval = app.interval_ms
+        let left = false
+        loop {
+            let event = canvas.screen.read_event(input[..got.to_u64()])
+            if event is terminal.Event.None { break }
+            let changed = false
+            if on_event(mut canvas, mut app, event, mut changed) {
+                left = true
+                break
+            }
+            // Clicks depend on what is on screen, so draw before the next one.
+            if changed {
+                app.fit_to(canvas.width(), canvas.height())
+                paint(mut canvas, mut app)
+                dirty = true
+            }
+        }
+        if left { break }
+        if app.interval_ms != interval { due = host.now() + app.interval_ms * 1_000_000 }
+    }
+    terminal.Host.close(move host).to_u8()
+}
+
+/// Returns true when qtop has to exit.
+priv fn on_event(mut canvas: Canvas, mut app: App, event: terminal.Event, mut changed: bool) -> bool {
+    match event {
+        terminal.Event.Resize { .. } => {
+            changed = true
+            false
+        }
+        terminal.Event.Mouse { kind, button, col, row, .. } => {
+            let hit: Option<Hit> = if kind == terminal.MOUSE_PRESS && button == 0 { canvas.hit_at(col.to_u64(), row.to_u64()) }
+                else if kind == terminal.MOUSE_SCROLL_UP { .Some(.Key(terminal.KEY_UP)) }
+                else if kind == terminal.MOUSE_SCROLL_DOWN { .Some(.Key(terminal.KEY_DOWN)) }
+                else { .None }
+            if hit is .Some(target) {
+                changed = true
+                app.on_hit(target)
+            } else {
+                false
+            }
+        }
+        terminal.Event.Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return false }
+            changed = true
+            app.on_key(code, mods)
+        }
+        _ => false
+    }
+}
+
+priv fn carry_out(mut b: Backend, order: Order) -> str needs { Darwin, std.sys.Process } {
+    let done: u64 = 0
+    let problem = ""
+    for (pid, start_id) in order.targets {
+        // Helpers often close by themselves once the app is gone.
+        match b.signal(pid, start_id, order.action.signal()) {
+            .Ok(_) => done += 1
+            .Err(why) => if problem.is_empty() { problem = why.clone() }
+        }
+    }
+    let name = order.name.clone()
+    if done == 0 && !problem.is_empty() { return "$name: $problem" }
+    match order.action {
+        .Quit => "Asked $name to quit"
+        .Kill => "Force quit $name"
+        .Stop => "Paused $name"
+        .Continue => "Resumed $name"
+    }
+}
+
+priv fn copy(text: str) -> str needs { std.sys.Process } {
+    try {
+        let child = std.sys.spawn_stdin(std.sys.command("pbcopy"))?
+        try { child.write_all(text)? } catch { _ => {} }
+        if std.sys.PipeChild.close_exit(move child)? is .Code(0) { "Copied to clipboard" } else { "pbcopy exited with error" }
+    } catch {
+        std.sys.IoError { kind, .. } => "pbcopy failed: $kind"
+    }
+}

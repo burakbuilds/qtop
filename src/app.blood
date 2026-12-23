@@ -1,0 +1,668 @@
+/// What the interactive view shows and how it answers keys. Nothing here touches the outside
+/// world: `App.todo` lists what the loop has to do.
+namespace qtop
+
+@derive(Copy, Eq)
+pub enum Tab { Cpu, Memory, Disk, Network, Ports }
+
+pub const TABS: [Tab; 5] = [.Cpu, .Memory, .Disk, .Network, .Ports]
+
+pub fn Tab.label(t: Tab) -> str {
+    match t { .Cpu => "CPU", .Memory => "Memory", .Disk => "Disk", .Network => "Network", .Ports => "Ports" }
+}
+
+pub fn Tab.short(t: Tab) -> str { match t { .Memory => "Mem", .Network => "Net", _ => t.label() } }
+
+pub fn Tab.sort(t: Tab) -> Sort {
+    match t { .Cpu | .Network => .Cpu, .Memory => .Mem, .Disk => .Disk, .Ports => .Ports }
+}
+
+priv fn Tab.step(t: Tab, by: u64) -> Tab {
+    for i in 0..5 { if TABS[i] == t { return TABS[(i + by) % 5] } }
+    t
+}
+
+@derive(Copy, Eq)
+pub enum Button { Quit, ForceQuit, Pause, Resume, ShowAll }
+
+pub fn Button.label(b: Button) -> str {
+    match b { .Quit => "Quit", .ForceQuit => "Force quit", .Pause => "Pause", .Resume => "Resume", .ShowAll => "Show all processes" }
+}
+
+@derive(Copy, Eq)
+pub enum Action { Quit, Kill, Stop, Continue }
+
+pub fn Action.signal(a: Action) -> i32 { match a { .Quit => 15, .Kill => 9, .Stop => 17, .Continue => 19 } }
+
+pub struct Order {
+    action: Action
+    name: str
+    /// PIDs and start IDs.
+    targets: Vec<(u32, u64)>
+}
+
+pub struct Confirm {
+    title: str
+    lines: Vec<str>
+    yes: str
+    accept: bool
+    order: Order
+    /// The details were only opened to ask this.
+    close_panel: bool
+}
+
+pub enum Task {
+    Act(Order)
+    Copy(str)
+    /// Take the next sample now instead of when it is due.
+    Sample
+    /// Look for projects and agents again.
+    Groups
+}
+
+/// Where everything goes. Wide windows show the list and the details side by
+/// side. In smaller ones the details take the place of the list.
+@derive(Copy)
+pub struct Layout {
+    wide: bool
+    big: bool
+    margin: u64
+    summary: Option<Area>
+    list: Option<Area>
+    panel: Option<Area>
+}
+
+pub fn Layout.new(w: u64, h: u64, panel_open: bool) -> Layout {
+    let margin: u64 = if w >= 100 { 2 } else { 1 }
+    let big = h >= 20
+    let wide = big && w >= 90
+    let top: u64 = if big { 2 } else { 1 }
+    let body = less(h, 2 * top)
+    let panel_w = if wide { std.num.clamp(w * 9 / 20, 44, 60) } else { w }
+    let list_w = if wide { w - 2 * margin - panel_w - 3 } else { less(w, 2 * margin) }
+    let summary_h: u64 = if big { 4 } else { 1 }
+    let listed = wide || !panel_open
+    Layout {
+        wide, big, margin
+        summary: if listed { .Some(Area { x: margin, y: top, w: list_w, h: summary_h }) } else { .None }
+        list: if listed { .Some(Area { x: margin, y: top + summary_h, w: list_w, h: less(body, summary_h) }) } else { .None }
+        panel: if wide || panel_open { .Some(Area { x: if wide { w - margin - panel_w } else { 0 }, y: top, w: panel_w, h: body }) } else { .None }
+    }
+}
+
+pub fn Layout.visible_rows(l: Layout) -> u64 { if l.list is .Some(a) { std.num.max(less(a.h, 1), 1) } else { 1 } }
+
+pub struct App {
+    snap: Snapshot
+    history: History = History {}
+    average: Average = Average {}
+    layout: Layout = Layout.new(80, 24, false)
+    tab: Tab
+    sort: Sort
+    desc: bool = true
+    view: View
+    /// The key and name of the group on show.
+    scope: Option<(str, str)> = .None
+    query: Query
+    filter: str
+    editing: bool = false
+    rows: Vec<Row> = []
+    selected: u64 = 0
+    selected_id: Option<RowId> = .None
+    follow_top: bool = true
+    scroll: u64 = 0
+    /// The button that Enter presses.
+    focus: Option<u64> = .None
+    /// Details replace the list. Only matters when both do not fit.
+    panel_open: bool = false
+    detail: Option<Detail> = .None
+    confirm: Option<Confirm> = .None
+    /// How far the page about this machine is scrolled.
+    system: Option<u64> = .None
+    help: bool = false
+    palette: Option<Palette> = .None
+    frozen: bool = false
+    interval_ms: u64
+    toast: Option<str> = .None
+    /// Set when the toast is new, so that it stays for its full time.
+    toast_is_new: bool = false
+    home: str
+    todo: Vec<Task> = []
+}
+
+pub fn App.new(move snap: Snapshot, cli: Cli, home: str) -> App {
+    let tab: Tab = match cli.sort { .Mem => .Memory, .Disk => .Disk, .Ports => .Ports, _ => .Cpu }
+    let app = App {
+        snap, tab, sort: cli.sort, view: cli.view, query: Query.parse(cli.filter), filter: cli.filter.clone()
+        interval_ms: cli.interval_ms, home: home.clone()
+    }
+    app.rebuild_rows()
+    app
+}
+
+/// Shows a message at the bottom for a while.
+pub fn App.say(mut app: App, text: str) {
+    app.toast = .Some(text.clone())
+    app.toast_is_new = true
+}
+
+/// Takes in the sample that was just written to `snap`.
+pub fn App.receive(mut app: App) {
+    if !app.snap.meta.first {
+        app.average.smooth(mut app.snap)
+        app.history.push(mut app.snap)
+    }
+    app.rebuild_rows()
+}
+
+/// A rate, unless there has only been one sample.
+pub fn App.measured(app: App, rate: Option<f64>) -> Option<f64> { if app.snap.meta.first { .None } else { rate } }
+
+pub fn App.wants_ports(app: App) -> bool { app.tab is .Ports || app.query.wants_ports() }
+
+pub fn App.fit_to(mut app: App, w: u64, h: u64) {
+    app.layout = Layout.new(w, h, app.panel_open)
+    app.keep_visible()
+}
+
+priv fn App.build(app: App, scoped: bool) -> Vec<Row> {
+    let scope: Option<str> = if scoped && app.scope is .Some(s) { .Some(s.0.clone()) } else { .None }
+    build_rows(app.snap, app.query, RowOptions { view: app.view, scope, ports_only: app.tab is .Ports, sort: app.sort, desc: app.desc })
+}
+
+pub fn App.rebuild_rows(mut app: App) {
+    if app.tab is .Network {
+        app.rows = link_rows(app.snap)
+    } else {
+        app.rows = app.build(true)
+        if app.rows.is_empty() && app.scope is .Some(_) && app.filter.is_empty() {
+            app.scope = .None
+            app.rows = app.build(false)
+        }
+    }
+    let found = if app.selected_id is .Some(id) { app.rows.find_index({ r => r.id == id }) } else { Option<u64>.None }
+    let busy = app.focus is .Some(_) || app.panel_open || app.confirm is .Some(_)
+    if found is .None && busy {
+        // Never move open details, or a question, on to some other app.
+        app.close_panel()
+        app.confirm = .None
+    }
+    let at = if app.follow_top { 0 } else { std.num.min(app.selected, less(app.rows.len(), 1)) }
+    if found is .Some(index) && (!app.follow_top || busy) { at = index }
+    app.selected = at
+    app.selected_id = app.id_at(at)
+    app.keep_visible()
+}
+
+priv fn App.id_at(app: App, i: u64) -> Option<RowId> {
+    if i < app.rows.len() { .Some(app.rows[i].id.clone()) } else { .None }
+}
+
+priv fn App.show_from_top(mut app: App) {
+    app.follow_top = true
+    app.selected_id = .None
+    app.close_panel()
+    app.rebuild_rows()
+}
+
+pub fn App.select(mut app: App, index: u64) {
+    if app.rows.is_empty() { return }
+    app.follow_top = false
+    app.selected = std.num.min(index, app.rows.len() - 1)
+    app.selected_id = app.id_at(app.selected)
+    app.keep_visible()
+}
+
+priv fn App.keep_visible(mut app: App) {
+    let visible = app.layout.visible_rows()
+    let scroll = std.num.min(app.scroll, less(app.rows.len(), visible))
+    app.scroll = std.num.clamp(scroll, less(app.selected + 1, visible), app.selected)
+}
+
+/// Where the members of a row are in the process table.
+pub fn App.members(app: App, row: Row) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(row.pids.len())
+    for pid in row.pids { if app.snap.find(pid) is .Some(i) { out.push(i) } }
+    out
+}
+
+/// The members that neither belong to nor were started by another member. Quitting these lets
+/// an app close its own helpers.
+pub fn App.roots(app: App, row: Row) -> Vec<u64> {
+    let pids: Set<u32> = Set.new()
+    for pid in row.pids { let _ = pids.insert(pid) }
+    let out: Vec<u64> = []
+    for i in app.members(row) {
+        let p = app.snap.procs[i]
+        let owned = p.owner is .Some(owner) && pids.contains(owner)
+        if !owned && !pids.contains(p.ppid) { out.push(i) }
+    }
+    out
+}
+
+/// The process that stands for the whole row.
+pub fn App.main_process(app: App, row: Row) -> Option<u64> {
+    if row.id is .Dev(key) {
+        for g in app.snap.groups { if g.key == key && g.root is .Some(pid) { return app.snap.find(pid) } }
+    }
+    let best: Option<u64> = .None
+    for i in app.roots(row) {
+        let p = app.snap.procs[i]
+        let better = match best {
+            .None => true
+            .Some(j) => {
+                let q = app.snap.procs[j]
+                p.mem > q.mem || (p.mem == q.mem && p.pid < q.pid)
+            }
+        }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+/// The process whose details belong next to the list.
+pub fn App.inspected(app: App) -> Option<u32> {
+    if app.layout.panel is .None || app.selected >= app.rows.len() { return .None }
+    if app.main_process(app.rows[app.selected]) is .Some(i) { .Some(app.snap.procs[i].pid) } else { .None }
+}
+
+pub fn App.is_paused(app: App, row: Row) -> bool {
+    if app.main_process(row) is .Some(i) { app.snap.procs[i].state is .Stopped } else { false }
+}
+
+/// Whether this copy of qtop runs inside the row's app.
+priv fn App.contains_self(app: App, row: Row) -> bool {
+    let pid = app.snap.meta.self_pid
+    for _ in 0..64 {
+        if row.pids.contains(pid) { return true }
+        let i = app.snap.find(pid) ?? return false
+        let parent = app.snap.procs[i].ppid
+        if parent == pid || parent <= 1 { return false }
+        pid = parent
+    }
+    false
+}
+
+/// Orange means one thing: this is worth looking at.
+pub fn App.needs_attention(app: App, row: Row) -> bool {
+    match app.tab {
+        .Memory => {
+            let mem = row.mem ?? 0
+            !(app.snap.memory.pressure is .Normal) && mem > 0 && mem >= app.snap.memory.total / 4
+        }
+        .Cpu => (row.cpu ?? 0.0) >= 25.0
+        _ => false
+    }
+}
+
+pub fn App.buttons(app: App) -> Vec<Button> {
+    if app.selected >= app.rows.len() { return [] }
+    let row = app.rows[app.selected]
+    if row.id is .Dev(_) { return [.ShowAll] }
+    let out: Vec<Button> = []
+    if !row.system && !row.pids.is_empty() {
+        out.push(.Quit)
+        out.push(.ForceQuit)
+        out.push(if app.is_paused(row) { .Resume } else { .Pause })
+    }
+    if row.pids.len() > 1 { out.push(.ShowAll) }
+    out
+}
+
+priv fn App.open_panel(mut app: App) {
+    if app.rows.is_empty() { return }
+    app.follow_top = false
+    app.panel_open = !app.layout.wide
+    app.focus = if app.buttons().is_empty() { .None } else { .Some(0) }
+}
+
+priv fn App.close_panel(mut app: App) {
+    app.focus = .None
+    app.panel_open = false
+}
+
+priv fn App.on_group(app: App) -> bool { app.selected < app.rows.len() && app.rows[app.selected].id is .Dev(_) }
+
+/// Returns true when the answer is to leave qtop itself.
+priv fn App.press(mut app: App, button: Button) -> bool {
+    if !(button is .ShowAll) && app.on_group() {
+        app.say("Open the group and select one process first")
+        return false
+    }
+    match button {
+        .Quit => return app.ask(.Quit)
+        .ForceQuit => return app.ask(.Kill)
+        .Pause => return app.ask(.Stop)
+        .Resume => if app.selected < app.rows.len() { app.todo.push(.Act(app.order(app.rows[app.selected], .Continue))) }
+        .ShowAll => {
+            if app.selected >= app.rows.len() { return false }
+            let name = app.rows[app.selected].name.clone()
+            match app.rows[app.selected].id {
+                .App(key) | .Dev(key) => {
+                    app.scope = .Some((key.clone(), name))
+                    app.show_from_top()
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn App.order(app: App, row: Row, action: Action) -> Order {
+    let targets = if action is .Quit { app.roots(row) } else { app.members(row) }
+    Order { action, name: row.name.clone(), targets: [(app.snap.procs[i].pid, app.snap.procs[i].start_id) for i in targets] }
+}
+
+priv fn App.ask(mut app: App, action: Action) -> bool {
+    if app.selected >= app.rows.len() || app.rows[app.selected].pids.is_empty() { return false }
+    if app.on_group() {
+        app.say("Open the group and select one process first")
+        return false
+    }
+    let row = app.rows[app.selected].clone()
+    let name = row.name.clone()
+    if row.system {
+        app.say("$name is part of the system and has to keep running")
+        return false
+    }
+    let holds_self = app.contains_self(row)
+    if row.pids.len() == 1 && row.pids[0] == app.snap.meta.self_pid && !(action is .Stop) { return true }
+    if holds_self && action is .Stop {
+        app.say("qtop runs inside $name, so pausing it would freeze qtop")
+        return false
+    }
+    let order = app.order(row, action)
+    let separate = if action is .Quit { order.targets.len() } else { app.roots(row).len() }
+    let (verb, effect) = match action {
+        .Kill => ("Force quit", "It stops at once, without saving.")
+        .Stop => ("Pause", "It stays frozen until you resume it.")
+        _ => ("Quit", "Unsaved work in it may be lost.")
+    }
+    let lines: Vec<str> = [effect]
+    if separate > 1 { lines.push("This affects $separate separate programs.") }
+    if holds_self { lines.push("qtop runs inside it and closes too.") }
+    let accept = lines.len() == 1
+    let close_panel = app.focus is .None && !app.panel_open
+    app.confirm = .Some(Confirm { title: "$verb $name?", lines, yes: verb, accept, order, close_panel })
+    app.follow_top = false
+    app.panel_open = !app.layout.wide
+    false
+}
+
+priv fn App.answer(mut app: App, yes: bool) {
+    let confirm = std.mem.take(mut app.confirm) ?? return
+    if yes || confirm.close_panel { app.close_panel() }
+    if yes { app.todo.push(.Act(confirm.order.clone())) }
+}
+
+priv fn App.set_tab(mut app: App, tab: Tab) {
+    app.system = .None
+    app.confirm = .None
+    app.tab = tab
+    app.sort = tab.sort()
+    app.desc = true
+    app.close_panel()
+    app.rebuild_rows()
+}
+
+priv fn App.set_filter(mut app: App, text: str) {
+    app.query = Query.parse(text)
+    app.filter = text.clone()
+    app.show_from_top()
+}
+
+/// Both of these return true when qtop has to exit.
+pub fn App.on_hit(mut app: App, hit: Hit) -> bool {
+    if app.confirm is .Some(_) {
+        if hit is .Answer(yes) { app.answer(yes) }
+        return false
+    }
+    let code: u32 = 0
+    match hit {
+        .Key(key) => code = key
+        .Command(index) => {
+            if app.palette is .Some(p) { app.palette = .Some(Palette { index, ..p.clone() }) }
+            code = terminal.KEY_ENTER
+        }
+        .Tab(tab) => {
+            app.editing = false
+            app.set_tab(tab)
+            return false
+        }
+        .Row(index) => {
+            app.editing = false
+            let open = app.selected == index && !app.follow_top
+            app.focus = .None
+            app.select(index)
+            if open { app.open_panel() }
+            return false
+        }
+        .Button(index) => {
+            let button = app.buttons().get_cloned(index) ?? return false
+            app.follow_top = false
+            app.focus = .Some(index)
+            return app.press(button)
+        }
+        .Sort(key) => {
+            app.editing = false
+            app.desc = key != app.sort || !app.desc
+            app.sort = key
+            app.show_from_top()
+            return false
+        }
+        .ClearFilter => {
+            app.editing = false
+            app.set_filter("")
+            return false
+        }
+        .Answer(_) => return false
+    }
+    if is_text(code) { app.editing = false }
+    app.on_key(code, 0)
+}
+
+/// Whether a key types something. The codes of other keys are not characters.
+pub fn is_text(code: u32) -> bool {
+    code >= 32 && code != 127 && code < 0x110000 && !(code >= 0xd800 && code <= 0xf8ff)
+}
+
+/// `text` without its last character.
+pub fn drop_last(text: str) -> str {
+    if text.is_empty() { "" } else { text[..std.text.char_start_before(text, text.len())].clone() }
+}
+
+pub fn App.on_key(mut app: App, code: u32, mods: u8) -> bool {
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    let back_tab = code == terminal.KEY_TAB && mods & terminal.MOD_SHIFT != 0
+    let left = code == terminal.KEY_LEFT || back_tab
+    let right = code == terminal.KEY_RIGHT || (code == terminal.KEY_TAB && !back_tab)
+    if ctrl && code == 'c' { return true }
+
+    if app.confirm is .Some(confirm) {
+        if left || right {
+            app.confirm = .Some(Confirm { accept: !confirm.accept, ..confirm.clone() })
+        } else if code == terminal.KEY_ENTER {
+            app.answer(confirm.accept)
+        } else if code == 'y' || code == 'Y' {
+            app.answer(true)
+        } else if code == 'n' || code == 'N' || code == 'q' || code == terminal.KEY_ESCAPE {
+            app.answer(false)
+        }
+        return false
+    }
+
+    if app.help {
+        if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || code == '?' || code == 'q' { app.help = false }
+        return false
+    }
+
+    if app.palette is .Some(current) {
+        let palette = current.clone()
+        if code == terminal.KEY_ESCAPE {
+            app.palette = .None
+            return false
+        }
+        let command = palette.on_key(code)
+        app.palette = if command is .Some(_) { .None } else { .Some(palette) }
+        return if command is .Some(key) { app.on_key(key, 0) } else { false }
+    }
+
+    if app.editing {
+        if code == terminal.KEY_ESCAPE {
+            app.editing = false
+            app.set_filter("")
+        } else if code == terminal.KEY_ENTER {
+            app.editing = false
+        } else if code == terminal.KEY_DOWN || code == terminal.KEY_UP {
+            app.editing = false
+            return app.on_key(code, mods)
+        } else if ctrl && code == 'u' {
+            app.set_filter("")
+        } else if code == terminal.KEY_BACKSPACE {
+            app.set_filter(drop_last(app.filter))
+        } else if is_text(code) {
+            let text = app.filter.clone()
+            text.push_scalar(code)
+            app.set_filter(text)
+        }
+        return false
+    }
+
+    if app.system is .Some(offset) {
+        if code == terminal.KEY_ESCAPE || code == 'm' || code == 'q' { app.system = .None }
+        else if code == terminal.KEY_UP || code == 'k' { app.system = .Some(less(offset, 1)) }
+        else if code == terminal.KEY_DOWN || code == 'j' { app.system = .Some(offset + 1) }
+        else if code == terminal.KEY_HOME || code == 'g' { app.system = .Some(0) }
+        else if code >= '1' && code <= '5' { app.set_tab(TABS[code - '1']) }
+        return false
+    }
+
+    if app.focus is .Some(index) {
+        let buttons = app.buttons()
+        let last = less(buttons.len(), 1)
+        if (code == terminal.KEY_LEFT && index == 0) || code == terminal.KEY_ESCAPE { app.close_panel() }
+        else if left { app.focus = .Some(less(index, 1)) }
+        else if right { app.focus = .Some(std.num.min(index + 1, last)) }
+        else if code == terminal.KEY_DOWN { app.focus = .Some(last) }
+        else if code == terminal.KEY_UP { app.focus = .Some(0) }
+        else if code == terminal.KEY_ENTER { return index < buttons.len() && app.press(buttons[index]) }
+        else { return app.shortcut(code) }
+        return false
+    }
+
+    if code == terminal.KEY_ESCAPE {
+        if app.panel_open {
+            app.close_panel()
+        } else if app.scope is .Some(_) {
+            app.scope = .None
+            app.show_from_top()
+        } else if !app.filter.is_empty() {
+            app.set_filter("")
+        }
+    }
+    else if left { app.set_tab(app.tab.step(4)) }
+    else if right { app.set_tab(app.tab.step(1)) }
+    else if code == terminal.KEY_DOWN || code == 'j' { app.select(app.selected + 1) }
+    else if code == terminal.KEY_UP || code == 'k' { app.select(less(app.selected, 1)) }
+    else if code == terminal.KEY_PAGE_DOWN { app.select(app.selected + app.layout.visible_rows()) }
+    else if code == terminal.KEY_PAGE_UP { app.select(less(app.selected, app.layout.visible_rows())) }
+    else if code == terminal.KEY_HOME || code == 'g' {
+        app.select(0)
+        app.follow_top = true
+    }
+    else if code == terminal.KEY_END || code == 'G' { app.select(std.u64.MAX) }
+    else if code == terminal.KEY_ENTER && app.on_group() { return app.press(.ShowAll) }
+    else if code == terminal.KEY_ENTER || code == 'i' { app.open_panel() }
+    else { return app.shortcut(code) }
+    false
+}
+
+priv fn App.shortcut(mut app: App, code: u32) -> bool {
+    if code == 'q' { return true }
+    if code == 't' || code == terminal.KEY_DELETE || code == terminal.KEY_BACKSPACE { return app.ask(.Quit) }
+    if code == 'K' { return app.ask(.Kill) }
+    if code == 'p' {
+        let paused = app.selected < app.rows.len() && app.is_paused(app.rows[app.selected])
+        return app.press(if paused { .Resume } else { .Pause })
+    }
+    if code == '?' { app.help = true }
+    else if code == ':' { app.palette = .Some(Palette {}) }
+    else if code == 'm' {
+        app.close_panel()
+        app.system = .Some(0)
+    }
+    else if code == '/' {
+        app.close_panel()
+        app.editing = true
+    }
+    else if code >= '1' && code <= '5' { app.set_tab(TABS[code - '1']) }
+    else if code == 'v' || code == 'P' || code == 'A' { app.change_view(code) }
+    else if code == 's' {
+        app.sort = match app.sort { .Name => .Pid, .Pid => app.tab.sort(), _ => .Name }
+        app.desc = true
+        app.show_from_top()
+    }
+    else if code == 'r' {
+        app.desc = !app.desc
+        app.show_from_top()
+    }
+    else if code == ' ' {
+        app.frozen = !app.frozen
+        if !app.frozen { app.todo.push(.Sample) }
+    }
+    else if code == '+' || code == '=' || code == '-' {
+        let ms = if code == '-' { app.interval_ms + 250 } else { less(app.interval_ms, 250) }
+        app.interval_ms = std.num.clamp(ms, MIN_INTERVAL_MS, MAX_INTERVAL_MS)
+        app.say("Updating every ${std.text.show(app.interval_ms.to_f64() / 1000.0)} s")
+    }
+    else if code == 'c' || code == 'y' {
+        if app.selected >= app.rows.len() { return false }
+        let i = app.main_process(app.rows[app.selected]) ?? return false
+        let p = app.snap.procs[i]
+        app.todo.push(.Copy(if code == 'y' { "${p.pid}" } else if p.cmdline.is_empty() { p.exe.clone() } else { p.cmdline.clone() }))
+    }
+    false
+}
+
+priv fn App.change_view(mut app: App, code: u32) {
+    let previous = app.view
+    app.view = if code == 'P' { .Projects } else if code == 'A' { .Agents } else { previous.next() }
+    if app.view == previous { app.view = .Apps }
+    if app.view.is_dev() && !previous.is_dev() { app.todo.push(.Groups) }
+    if app.tab is .Network && app.view.is_dev() { app.set_tab(.Cpu) }
+    app.scope = .None
+    app.show_from_top()
+}
+
+priv const COMMANDS: [(str, u32); 14] = [
+    ("Search", '/'), ("Details about this machine", 'm'), ("Cycle views (apps, processes, tree…)", 'v'), ("Project view", 'P'),
+    ("Agent monitoring", 'A'), ("Sort by usage, name or PID", 's'), ("Reverse the order", 'r'), ("Pause or resume updates", ' '),
+    ("Update faster", '+'), ("Update slower", '-'), ("Copy the command", 'c'), ("Copy the PID", 'y'), ("Keyboard help", '?'),
+    ("Exit", 'q'),
+]
+pub const COMMAND_COUNT: u64 = 14
+
+/// Finds a command by name.
+pub struct Palette { query: str = "", index: u64 = 0 }
+
+pub fn Palette.matches(p: Palette) -> Vec<(str, u32)> {
+    let wanted = std.text.lower(p.query)
+    [(label.clone(), key) for (label, key) in COMMANDS if std.text.lower(label).contains(wanted)]
+}
+
+/// Returns the key of the command that was chosen.
+priv fn Palette.on_key(mut p: Palette, code: u32) -> Option<u32> {
+    if code == terminal.KEY_ENTER {
+        let found = p.matches()
+        return if p.index < found.len() { .Some(found[p.index].1) } else { .None }
+    }
+    if code == terminal.KEY_DOWN { p.index = std.num.min(p.index + 1, less(p.matches().len(), 1)) }
+    else if code == terminal.KEY_UP { p.index = less(p.index, 1) }
+    else if code == terminal.KEY_BACKSPACE { p = Palette { query: drop_last(p.query) } }
+    else if is_text(code) {
+        p.query.push_scalar(code)
+        p.index = 0
+    }
+    .None
+}

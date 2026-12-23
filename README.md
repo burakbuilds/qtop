@@ -1,12 +1,10 @@
 # qtop
 
-A system monitor for the terminal on macOS, Linux and Windows. Pick a tab, see which app is using the most, and quit it if you want to.
+A system monitor for the terminal on macOS, written in [Blood](https://github.com/anomalyco/blood). Pick a tab, see which app is using the most, and quit it if you want to.
 
 ![The CPU tab of qtop with sample data](assets/screenshot.png)
 
 ## Install
-
-On macOS and Linux:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/burakbuilds/qtop/main/install.sh | sh
@@ -14,14 +12,16 @@ curl -fsSL https://raw.githubusercontent.com/burakbuilds/qtop/main/install.sh | 
 
 Then run `qtop`. The script installs the latest release to `~/.local/bin` or `/usr/local/bin`, and tells you what to do if that folder is not on your `PATH`. Set `QTOP_INSTALL_DIR` to choose another folder. To update later, run `qtop update` or `qtop upgrade`.
 
-On Windows, download `qtop-windows-x64.zip` from the [releases page](https://github.com/burakbuilds/qtop/releases) and move `qtop.exe` to a folder on your `PATH`. There, `qtop update` tells you when a newer version is out.
+qtop needs a Mac with Apple silicon and macOS 15 or newer. The [releases page](https://github.com/burakbuilds/qtop/releases) has the file too, with its checksum in `SHA256SUMS`. The build is not notarized, so macOS blocks it when it is downloaded with a browser. The install script avoids that.
 
-The releases page has the macOS and Linux files too, with checksums in `SHA256SUMS`. The macOS builds are not notarized, so macOS blocks them when they are downloaded with a browser. The install script avoids that.
+Up to 0.1.2 qtop was written in Rust and also ran on Linux, Windows and Intel Macs. [That release](https://github.com/burakbuilds/qtop/releases/tag/v0.1.2) stays available but gets no updates. On Linux and older Macs the install script picks it for you. The last Rust source is at [`22332de`](https://github.com/burakbuilds/qtop/tree/22332de).
 
-With a recent stable Rust toolchain you can build it yourself:
+With [Blood](https://github.com/anomalyco/blood) 0.0.19 and Xcode you can build it yourself. The program ends up in `dist/qtop`:
 
 ```sh
-cargo install --git https://github.com/burakbuilds/qtop --locked
+git clone https://github.com/burakbuilds/qtop
+cd qtop
+blood build --release -o dist/qtop
 ```
 
 ## Use
@@ -58,7 +58,7 @@ More keys for when you need them:
 
 CPU figures are shares of the whole machine, so the apps add up to the number at the top. They are averaged over a few samples to keep the list steady. Charts keep up to 60 samples.
 
-Background processes of the operating system share one row, named after the system. It cannot be quit. On macOS, helpers that the system runs for an app, such as the ones that draw web pages, count towards that app. A Node or Bun command that starts with an absolute script path under `node_modules` is named after its project folder. Choose **Show all processes** in the panel to see what an app is made of.
+Background processes of the operating system share one row, named after the system. It cannot be quit. Helpers that the system runs for an app, such as the ones that draw web pages, count towards that app. A Node or Bun command that starts with an absolute script path under `node_modules` is named after its project folder. Choose **Show all processes** in the panel to see what an app is made of.
 
 Quit asks the app's main process to close and lets it clean up its helpers. Force quit and pause apply to all of its processes. When a row covers several separate programs, or the terminal qtop runs in, the confirmation says so and starts on Cancel. If a process has exited and its PID was reused, qtop sends nothing.
 
@@ -74,11 +74,11 @@ qtop --projects --port 3000 --dump
 
 Use **P** or **A** in the terminal. Press the same key again to return to apps. Enter opens the selected group, Esc returns to the list. Choose a specific process before quitting or pausing it. The Network tab continues to show interfaces for the whole machine.
 
-**Projects** groups recognized developer tools such as Node, Bun, Python, Cargo and their helpers by folder. On macOS and Linux qtop uses the nearest project marker (for example `.git`, `package.json`, `pyproject.toml` or `Cargo.toml`), falling back to the working directory when available. Two directories with the same name stay separate. Helpers inherit the nearest recognized ancestor's project unless they have a project of their own.
+**Projects** groups recognized developer tools such as Node, Bun, Python, Cargo and their helpers by folder. qtop uses the nearest project marker (for example `.git`, `package.json`, `pyproject.toml` or `Cargo.toml`), falling back to the working directory when available. Two directories with the same name stay separate. Helpers inherit the nearest recognized ancestor's project unless they have a project of their own.
 
 **Agents** groups recognizable Codex, Claude Code, Gemini CLI, OpenCode and Aider processes with their descendants. Sessions have separate root PIDs. CPU, memory, disk activity and ports describe local processes. Token usage, API cost and remote activity are outside these measurements.
 
-Detection is heuristic. Resources of a process can appear in both views but count once within a view. Unknown launchers and processes without permission to inspect them may be missing. Windows exposes fewer details here, so detection uses visible executables and project-local paths such as `.venv` or `target`. Developer grouping runs only when requested.
+Detection is heuristic. Resources of a process can appear in both views but count once within a view. Unknown launchers and processes without permission to inspect them may be missing. Developer grouping runs only when requested.
 
 Filtering selects groups with a matching member or label. Totals include the whole selected group. The drill-down keeps the current filter. JSON output uses a `projects` or `agents` array with names, folders, root PIDs, member PIDs, CPU share, memory in bytes, combined disk bytes per second and ports. Sorting and `--top` apply to groups.
 
@@ -100,11 +100,11 @@ Filters combine with AND. Quote expressions containing spaces or comparison oper
 
 Text snapshots default to 20 processes. JSON includes all matching processes by default. Both sort before applying the limit. Host totals describe the whole system. Network totals skip tunnels and bridges when a physical interface is present, because the same traffic would be counted twice. The benchmark measures sampling without drawing the interface.
 
-Hardware readings and access to process details vary by OS and permissions. On macOS, memory and disk usage of processes owned by other users is hidden (`null` in JSON) unless qtop runs with `sudo`. Windows currently uses executable paths for commands. Quit and force quit both force termination on Windows, where pause and resume are unavailable.
+Memory and disk usage of processes owned by other users is hidden (`null` in JSON) unless qtop runs with `sudo`.
 
 ## Development
 
-Run `cargo test --locked` for unit tests and a native sampling check. After `cargo build --release --locked`, run `python3 tests/snapshots.py` (or `python` on Windows) to check sorting, filtering and row limits on real snapshots. Bug reports and pull requests are welcome.
+Run `blood test` for unit tests. After `blood build --release -o dist/qtop`, run `python3 tests/snapshots.py` to check sorting, filtering and row limits on real snapshots. Bug reports and pull requests are welcome.
 
 ## License
 

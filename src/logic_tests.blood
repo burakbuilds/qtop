@@ -1,0 +1,239 @@
+/// Tests of everything that does not need a real Mac: text, filters, options, rows and keys.
+namespace qtop
+
+priv fn proc(pid: u32, ppid: u32, name: str, cpu: f64) -> Proc {
+    Proc {
+        pid, ppid, start_id: pid.to_u64() * 10, uid: 501, is_mine: true, start_secs: 100, comm: [0; 16], name: name.clone()
+        group: name.clone(), exe: "/Applications/$name", cpu, mem: 1000, user: "me"
+    }
+}
+
+priv fn snapshot(move procs: Vec<Proc>) -> Snapshot {
+    let snap = Snapshot { procs, meta: Meta { first: false, self_pid: 999 } }
+    for i in 0..snap.procs.len() { snap.index.insert(snap.procs[i].pid, i) }
+    snap
+}
+
+priv fn names(rows: Vec<Row>) -> str { std.text.join(["${r.prefix}${r.name}" for r in rows], "|") }
+
+priv fn app_with(move procs: Vec<Proc>) -> App { App.new(snapshot(move procs), Cli {}, "/Users/me") }
+
+test "sizes and shares read well" {
+    assert fmt_size(0.0) == "0 KB"
+    assert fmt_size(3650722201.0) == "3.4 GB"
+    assert fmt_size(1023.6 * MB) == "1.0 GB"
+    assert fmt_bytes(500) == "500B"
+    assert fmt_bytes(150 * 1048576) == "150M"
+    assert fmt_share(0.3) == "<1%"
+    assert fmt_share(2.5) == "3%"
+    assert fmt_duration(90061) == "1d 1h"
+    assert fmt_duration(3661) == "1h 01m"
+}
+
+test "a size needs a sensible number" {
+    assert parse_size("200m") == .Some(209715200)
+    assert parse_size("1.5gb") == .Some(1610612736)
+    assert parse_size("2") == .Some(2097152)
+    assert parse_size("-1") == .None
+    assert parse_size("1e300") == .None
+}
+
+test "names of apps, helpers and versions" {
+    assert app_bundle("/Applications/Arc.app/Contents/MacOS/Arc") == .Some("Arc")
+    assert derive_group_name("Slack Helper (GPU)", "/opt/x") == "Slack"
+    assert is_system_path("/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock")
+    assert !is_system_path("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder")
+    assert is_system_path("/System/Volumes/Preboot/Cryptexes/App/usr/libexec/x") == true
+    assert looks_like_version("2.1.4") && !looks_like_version("node")
+}
+
+test "commands are summarized" {
+    assert summarize_command("node", "/usr/bin/node", ["node", "--flag", "/Users/me/a/very/long/path/to/server.js"]) == "node to/server.js"
+    assert summarize_command("sh", "/bin/sh", ["sh", "-c", "ls"]) == "sh -c ls"
+    assert summarize_command("x", "/bin/x", []) == "x"
+}
+
+test "text from processes cannot drive the terminal" {
+    assert printable("a\u{1b}[2Jb") == "a [2Jb"
+    assert printable("a\u{202e}b") == "a b"
+    assert truncate_ellipsis("abcdef", 4) == "abc…"
+}
+
+test "ports are listed until space runs out" {
+    let ports: Vec<Port> = [Port { port: 8080, proto: .Tcp, addr: "*" }, Port { port: 3000, proto: .Tcp, addr: "*" }, Port { port: 53, proto: .Udp, addr: "*" }]
+    assert list_ports(ports, 40) == "3000, 8080, 53 udp"
+    assert list_ports(ports, 9) == "3000 +2"
+    assert fmt_ports(ports, 2) == ":8080,:3000+1"
+}
+
+test "filters" {
+    let p = proc(42, 1, "Node", 12.0)
+    p.ports = [Port { port: 3000, proto: .Tcp, addr: "*" }]
+    for good in ["node", "cpu>5", "cpu>=12", "-chrome", "!chrome", "port:3000", "port:*", "has:ports", "pid:42", "user:me", "NODE cpu<50", "4"] {
+        assert Query.parse(good).matches(p)
+    }
+    for bad in ["chrome", "cpu>50", "-node", "port:80", "pid:4", "mem>1g", "cpu>x", "port:x", "user:", "cpu>101"] {
+        assert !Query.parse(bad).matches(p)
+    }
+    assert Query.parse("cpu>x").error == .Some("cpu>x needs a percentage from 0 to 100, such as cpu>5")
+    p.restricted = true
+    assert !Query.parse("cpu<50").matches(p)
+}
+
+priv fn usage_error(args: Vec<str>) -> str { try { let _ = Cli.parse(args)?; "" } catch { BadUsage { about } => about } }
+
+test "options" {
+    let c = Cli.parse(["--top", "3", "-s", "MEM"])?
+    assert c.mode is .Dump && c.top == .Some(3) && c.sort is .Mem
+    let p = Cli.parse(["--port", "3000", "-f", "node"])?
+    assert p.filter == "node port:3000" && p.view is .Flat && p.sort is .Ports
+    assert Cli.parse(["-f", "-chrome"])?.filter == "-chrome"
+    assert Cli.parse(["-i", "5"])?.interval_ms == 250
+    assert Cli.parse(["--bench", "99"])?.mode == Mode.Bench(60)
+    assert usage_error(["--json", "--dump"]) == "choose one of update, --dump, --json, --inspect or --bench"
+    assert usage_error(["--top"]) == "--top requires a value"
+    assert usage_error(["--port", "0"]) == "--port requires a number from 1 to 65535"
+    assert usage_error(["--bench", "--agents"]) == "project and agent views require the interactive view, --dump or --json"
+    assert usage_error(["what"]) == "unknown argument 'what'"
+}
+
+test "processes of an app share a row" {
+    let snap = snapshot([proc(1, 0, "B", 1.0), proc(2, 1, "A", 5.0), proc(3, 1, "B", 7.0)])
+    let rows = build_rows(snap, Query {}, RowOptions { view: .Apps, sort: .Cpu })
+    assert names(rows) == "B|A"
+    assert rows[0].cpu == .Some(8.0) && rows[0].pids == [3, 1]
+    assert names(build_rows(snap, Query {}, RowOptions { view: .Flat, sort: .Pid })) == "B|A|B"
+}
+
+test "the system answers for what no app used" {
+    let hidden = proc(7, 1, "daemon", 0.0)
+    hidden.restricted = true
+    hidden.is_mine = false
+    hidden.uid = 0
+    let snap = snapshot([proc(2, 1, "A", 5.0), hidden])
+    snap.cpu.total = 30.0
+    let rows = app_rows(snap, Query {})
+    assert rows[1].name == "macOS" && rows[1].system && rows[1].cpu == .Some(25.0) && rows[1].mem is .None
+}
+
+test "the tree draws its branches" {
+    let snap = snapshot([proc(1, 0, "root", 0.0), proc(2, 1, "a", 9.0), proc(3, 1, "b", 5.0), proc(4, 2, "c", 1.0)])
+    let rows = build_rows(snap, Query {}, RowOptions { view: .Tree, sort: .Cpu })
+    assert names(rows) == "root|├─ a|│  └─ c|└─ b"
+}
+
+test "projects and agents" {
+    let shell = proc(10, 1, "zsh", 0.0)
+    let claude = proc(11, 10, "claude", 3.0)
+    claude.exe = "/Users/me/.local/bin/claude"
+    let node = proc(12, 11, "node", 2.0)
+    let folders: Map<u32, str> = Map.new()
+    folders.insert(11, "/code/shop")
+    folders.insert(12, "/code/shop")
+    let agents: Map<u32, str> = Map.new()
+    agents.insert(11, "Claude Code")
+    let snap = snapshot([shell, claude, node])
+    snap.groups = discover(snap.procs, folders, agents)
+    assert names(dev_rows(snap, .Projects, Query {})) == "shop"
+    let sessions = dev_rows(snap, .Agents, Query {})
+    assert names(sessions) == "Claude Code #11 · shop" && sessions[0].pids == [11, 12] && sessions[0].cpu == .Some(5.0)
+}
+
+test "an average follows bursts slowly and exits at once" {
+    let snap = snapshot([proc(1, 0, "A", 10.0), proc(2, 0, "B", 20.0)])
+    snap.cpu.total = 30.0
+    let average = Average {}
+    average.smooth(mut snap)
+    assert snap.cpu.total == 30.0
+    snap.procs[0].cpu = 20.0
+    snap.cpu.total = 40.0
+    average.smooth(mut snap)
+    assert std.f64.abs(snap.procs[0].cpu - 14.0) < 0.001 && std.f64.abs(snap.cpu.total - 34.0) < 0.001
+    let _ = snap.procs.pop()?
+    snap.procs[0].cpu = 14.0
+    snap.cpu.total = 14.0
+    average.smooth(mut snap)
+    assert std.f64.abs(snap.cpu.total - 14.0) < 0.001
+}
+
+test "the selection follows a row, not a place" {
+    let app = app_with([proc(1, 0, "A", 9.0), proc(2, 0, "B", 5.0)])
+    app.select(1)
+    assert app.rows[app.selected].name == "B"
+    app.snap.procs[1].cpu = 50.0
+    app.rebuild_rows()
+    assert app.selected == 0 && app.rows[0].name == "B"
+}
+
+test "quitting asks first and targets the roots" {
+    let app = app_with([proc(5, 1, "A", 9.0), proc(6, 5, "A", 5.0)])
+    assert !app.on_key('t', 0)
+    assert app.confirm is .Some(_) && app.todo.is_empty()
+    assert !app.on_key('n', 0)
+    assert app.confirm is .None && app.todo.is_empty()
+    assert !app.on_key('K', 0) && !app.on_key(terminal.KEY_ENTER, 0)
+    assert app.todo.len() == 1
+    match app.todo[0] {
+        .Act(order) => assert order.action is .Kill && order.targets.len() == 2
+        _ => assert false
+    }
+    app.todo.clear()
+    assert !app.on_key('t', 0) && !app.on_key('y', 0)
+    match app.todo[0] {
+        .Act(order) => assert order.targets == [(5u32, 50u64)]
+        _ => assert false
+    }
+}
+
+test "qtop never pauses what it runs in" {
+    let app = app_with([proc(5, 1, "Term", 9.0), proc(999, 5, "qtop", 1.0)])
+    assert !app.on_key('p', 0)
+    assert app.confirm is .None && app.toast == .Some("qtop runs inside Term, so pausing it would freeze qtop")
+}
+
+test "a filter is typed, corrected and cleared" {
+    let app = app_with([proc(1, 0, "Arc", 9.0), proc(2, 0, "Book", 5.0)])
+    let keys: Vec<u32> = ['/', 'b', 'o', 'x']
+    for key in keys { let _ = app.on_key(key, 0) }
+    assert app.rows.is_empty()
+    let _ = app.on_key(terminal.KEY_BACKSPACE, 0)
+    assert names(app.rows) == "Book" && app.editing
+    let _ = app.on_key(terminal.KEY_ESCAPE, 0)
+    assert app.rows.len() == 2 && !app.editing
+}
+
+test "the command palette presses the key for you" {
+    let app = app_with([proc(1, 0, "Arc", 9.0)])
+    let keys: Vec<u32> = [':', 'm', 'a', 'c', 'h', 'i', 'n', 'e']
+    for key in keys { let _ = app.on_key(key, 0) }
+    let _ = app.on_key(terminal.KEY_ENTER, 0)
+    assert app.palette is .None && app.system == .Some(0)
+}
+
+test "every size of window can be drawn" {
+    let caps = terminal.caps_for("xterm-256color", "truecolor", .None, .None)
+    let app = app_with([proc(1, 0, "Arc", 9.0), proc(2, 1, "Arc", 5.0), proc(3, 0, "日本語 👩‍💻 é", 1.0)])
+    for (w, h) in [(1u16, 1u16), (40, 9), (41, 12), (63, 19), (74, 20), (90, 20), (100, 40), (250, 70)] {
+        for keys in ["", "t", "n2", "3", "4", "5", "1i", "?", "?:", "m"] {
+            for key in keys.chars() { let _ = app.on_key(key, 0) }
+            let canvas = Canvas.new(caps, w, h, true)
+            app.fit_to(w.to_u64(), h.to_u64())
+            paint(mut canvas, mut app)
+            assert terminal.verify_invariants(canvas.screen.grid)
+            let _ = app.on_key(terminal.KEY_ESCAPE, 0)
+        }
+    }
+}
+
+test "the latest version comes from the redirect" {
+    let page = "https://github.com/burakbuilds/qtop/releases"
+    assert tagged_version("HTTP/2 302 \r\nlocation: $page/tag/v0.12.3\r\n\r\nHTTP/2 200 \r\n\r\n") == .Some("0.12.3")
+    assert tagged_version("location: $page\r\n") is .None
+    assert tagged_version("location: $page/tag/vnext\r\n") is .None
+}
+
+test "versions compare by number" {
+    assert is_newer("0.1.10", "0.1.9")
+    assert is_newer("1.0.0", "0.9.9")
+    assert !is_newer(VERSION, VERSION)
+}

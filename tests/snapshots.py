@@ -8,8 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-exe = "qtop.exe" if os.name == "nt" else "qtop"
-binary = Path(__file__).resolve().parents[1] / "target" / "release" / exe
+binary = Path(__file__).resolve().parents[1] / "dist" / "qtop"
 
 
 def run(*args):

@@ -1,0 +1,144 @@
+/// Command line options.
+namespace qtop
+
+pub const VERSION: str = "0.2.0"
+pub const MIN_INTERVAL_MS: u64 = 250
+pub const MAX_INTERVAL_MS: u64 = 10_000
+
+@derive(Copy, Eq)
+pub enum Mode { Tui, Dump, Json, Inspect(u32), Bench(u64), Update, Help, Version }
+
+pub struct Cli {
+    mode: Mode = .Tui
+    top: Option<u64> = .None
+    interval_ms: u64 = 1000
+    filter: str = ""
+    view: View = .Apps
+    sort: Sort = .Cpu
+}
+
+pub struct BadUsage { about: str }
+
+priv const VIEWS: [(str, View); 7] = [
+    ("flat", .Flat), ("tree", .Tree), ("project", .Projects), ("projects", .Projects), ("agent", .Agents), ("agents", .Agents),
+    ("grouped", .Apps),
+]
+priv const SORTS: [(str, Sort); 9] = [
+    ("cpu", .Cpu), ("mem", .Mem), ("ram", .Mem), ("disk", .Disk), ("io", .Disk), ("pid", .Pid), ("name", .Name),
+    ("ports", .Ports), ("port", .Ports),
+]
+
+pub fn Cli.parse(args: Vec<str>) -> Cli fails { BadUsage } {
+    let c = Cli {}
+    let port: Option<u16> = .None
+    let view: Option<View> = .None
+    let sort: Option<Sort> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        let value = args.get_cloned(i + 1)
+        i += 1
+        if arg == "-h" || arg == "--help" { return Cli { mode: .Help } }
+        if arg == "-V" || arg == "--version" { return Cli { mode: .Version } }
+        if arg == "update" || arg == "upgrade" { c.set_mode(.Update)?; continue }
+        if arg == "--dump" { c.set_mode(.Dump)?; continue }
+        if arg == "--json" { c.set_mode(.Json)?; continue }
+        if arg == "--projects" { view = .Some(.Projects); continue }
+        if arg == "--agents" { view = .Some(.Agents); continue }
+        if arg == "--bench" {
+            let samples: u64 = 5
+            if value is .Some(text) && !text.starts_with("-") {
+                samples = std.num.parse_u64(text) ?? fail BadUsage { about: "invalid value for $arg" }
+                i += 1
+            }
+            c.set_mode(.Bench(std.num.clamp(samples, 1, 60)))?
+            continue
+        }
+        if !one_of(arg, ["--top", "--port", "--inspect", "-i", "--interval", "-f", "--filter", "-v", "--view", "-s", "--sort"]) {
+            fail BadUsage { about: "unknown argument '$arg'" }
+        }
+        let text = value ?? fail BadUsage { about: "$arg requires a value" }
+        let invalid = "invalid value for $arg"
+        i += 1
+        if arg == "--top" { c.top = .Some(std.num.parse_u64(text) ?? fail BadUsage { about: invalid }) }
+        else if arg == "--port" {
+            if port is .Some(_) { fail BadUsage { about: "specify --port only once" } }
+            let number = std.num.parse_u16(text) ?? 0
+            if number == 0 { fail BadUsage { about: "--port requires a number from 1 to 65535" } }
+            port = .Some(number)
+        }
+        else if arg == "--inspect" {
+            c.set_mode(.Inspect(std.num.parse_u32(text) ?? fail BadUsage { about: "--inspect requires a numeric PID" }))?
+        }
+        else if arg == "-i" || arg == "--interval" {
+            c.interval_ms = std.num.clamp(std.num.parse_u64(text) ?? fail BadUsage { about: invalid }, MIN_INTERVAL_MS, MAX_INTERVAL_MS)
+        }
+        else if arg == "-f" || arg == "--filter" {
+            // Single-dash exclusions such as -chrome are valid queries.
+            if text.starts_with("--") { fail BadUsage { about: "$arg requires a value" } }
+            if Query.parse(text).error is .Some(error) { fail BadUsage { about: "filter term $error" } }
+            c.filter = text
+        }
+        else if arg == "-v" || arg == "--view" { view = .Some(named(VIEWS, text) ?? fail BadUsage { about: invalid }) }
+        else { sort = .Some(named(SORTS, text) ?? fail BadUsage { about: invalid }) }
+    }
+
+    if c.top is .Some(_) {
+        match c.mode {
+            .Tui => c.mode = .Dump
+            .Dump | .Json => {}
+            _ => fail BadUsage { about: "--top requires --dump or --json" }
+        }
+    }
+    let listing = c.mode is .Tui | .Dump | .Json
+    if port is .Some(number) {
+        if !listing { fail BadUsage { about: "--port requires the interactive view, --dump or --json" } }
+        c.filter = if c.filter.is_empty() { "port:$number" } else { "${c.filter} port:$number" }
+        // An app's row can include unrelated processes sharing the same executable.
+        c.view = .Flat
+        c.sort = .Ports
+    }
+    c.view = view ?? c.view
+    c.sort = sort ?? c.sort
+    if c.view.is_dev() && !listing {
+        fail BadUsage { about: "project and agent views require the interactive view, --dump or --json" }
+    }
+    c
+}
+
+priv fn named<T: Copy>(options: [(str, T)], text: str) -> Option<T> {
+    let wanted = std.text.ascii_lower_str(text)
+    for (name, value) in options { if name == wanted { return .Some(value) } }
+    .None
+}
+
+priv fn Cli.set_mode(mut c: Cli, mode: Mode) fails { BadUsage } {
+    if !(c.mode is .Tui) && c.mode != mode {
+        fail BadUsage { about: "choose one of update, --dump, --json, --inspect or --bench" }
+    }
+    c.mode = mode
+}
+
+pub const HELP: str = """
+    qtop 0.2.0 — a simple system monitor for the terminal
+
+    USAGE:
+      qtop [OPTIONS]
+      qtop update            Install the latest release (or: qtop upgrade)
+
+    OPTIONS:
+      --dump                 Print a single human-readable snapshot of all metrics and exit
+      --json                 Print full snapshot as JSON and exit
+      --top <N>              Limit rows in --dump / --json (default: 20 / all). Alone implies --dump
+      --bench [N]            Time N samples (1..60, default: 5)
+      --port <N>             Show processes using port N (defaults to the flat Ports view)
+      --inspect <PID>        Inspect a single process (cwd, ports, cmd, parent chain) and exit
+      -i, --interval <MS>    Refresh interval in milliseconds (250..10000, default: 1000)
+      -f, --filter <QUERY>   Process filter (e.g. 'node cpu>5 mem>200m port:3000 -chrome')
+      -v, --view <MODE>      grouped | flat | tree | projects | agents
+      --projects             Group development processes by project folder
+      --agents               Show coding agent sessions and their children
+      -s, --sort <COL>       Sort processes by cpu | mem | disk | ports | name | pid
+      -V, --version          Print version
+      -h, --help             Print this help
+    """

@@ -1,4 +1,6 @@
 /target
+/dist
+.blood/
 .DS_Store
 .env*
 .claude/

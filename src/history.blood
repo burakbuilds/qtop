@@ -1,0 +1,125 @@
+/// What the list remembers from one sample to the next.
+namespace qtop
+
+/// Averages CPU use over the last few samples, so that the list does not
+/// reshuffle on every short burst. An app that starts or exits changes the
+/// total at once, as far as the measured total confirms it.
+@derive(Copy)
+pub struct Average {
+    is_running: bool = false
+    /// What the previous sample ended up with: the averages of all processes, the part of the
+    /// total that no process accounts for, and the total itself.
+    listed: f64 = 0.0
+    hidden: f64 = 0.0
+    total: f64 = 0.0
+    user: f64 = 0.0
+    sys: f64 = 0.0
+    /// What processes that have exited still add to the averaged total.
+    lingering: f64 = 0.0
+}
+
+priv const NEWEST: f64 = 0.4
+
+priv fn blend(old: f64, new: f64) -> f64 { old + (new - old) * NEWEST }
+
+pub fn Average.smooth(mut a: Average, mut snap: Snapshot) {
+    let hidden = snap.cpu.total - snap.cpu.exited
+    let listed: f64 = 0.0
+    let started: f64 = 0.0
+    let exited = a.listed
+    for p in mut snap.procs {
+        hidden -= p.cpu
+        if p.average is .Some(old) {
+            exited -= old
+            p.cpu = blend(old, p.cpu)
+        } else {
+            started += p.cpu
+        }
+        p.average = .Some(p.cpu)
+        listed += p.cpu
+    }
+    if a.is_running {
+        snap.cpu.exited = std.f64.max(std.f64.min(hidden - a.hidden, exited), 0.0)
+        a.lingering = std.f64.max(blend(a.lingering + exited, snap.cpu.exited), 0.0)
+        let average = blend(a.total, snap.cpu.total)
+        let step = std.f64.max(std.f64.min(snap.cpu.total - average, started * (1.0 - NEWEST)), -a.lingering)
+        a.lingering += std.f64.min(step, 0.0)
+        snap.cpu.total = average + step
+        let scale = snap.cpu.total / std.f64.max(average, 0.0000001)
+        snap.cpu.user = blend(a.user, snap.cpu.user) * scale
+        snap.cpu.sys = blend(a.sys, snap.cpu.sys) * scale
+    }
+    a.is_running = true
+    a.listed = listed
+    a.hidden = snap.cpu.total - snap.cpu.exited - listed
+    a.total = snap.cpu.total
+    a.user = snap.cpu.user
+    a.sys = snap.cpu.sys
+}
+
+priv const SAMPLES: u64 = 60
+
+/// CPU share, memory and disk activity in the last samples. Connections only use the first.
+pub struct Track {
+    samples: Vec<[f32; 3]> = []
+    oldest: u64 = 0
+    seen_at: u64 = 0
+}
+
+priv fn Track.push(mut t: Track, a: f64, b: f64, c: f64) {
+    let sample = [a.to_f32(), b.to_f32(), c.to_f32()]
+    if t.samples.len() < SAMPLES {
+        t.samples.push(sample)
+        return
+    }
+    t.samples[t.oldest] = sample
+    t.oldest = (t.oldest + 1) % SAMPLES
+}
+
+pub fn Track.column(t: Track, n: u64) -> Vec<f64> {
+    let len = t.samples.len()
+    [t.samples[(t.oldest + i) % len][n].to_f64() for i in 0..len]
+}
+
+/// Processes keep their own track, in `Proc.track`.
+pub struct History {
+    tick: u64 = 0
+    disk: Track = Track {}
+    net: Track = Track {}
+    rows: Map<RowId, Track> = Map.new()
+}
+
+pub fn History.push(mut h: History, mut snap: Snapshot) {
+    h.tick += 1
+    h.disk.push(snap.disk.in_bps + snap.disk.out_bps, 0.0, 0.0)
+    h.net.push(snap.net.in_bps + snap.net.out_bps, 0.0, 0.0)
+    for p in mut snap.procs { p.track.push(p.cpu, p.mem.to_f64(), p.disk()) }
+    let everything = Query {}
+    for r in app_rows(snap, everything) { h.push_row(r) }
+    if !snap.groups.is_empty() {
+        for r in dev_rows(snap, .Projects, everything) { h.push_row(r) }
+        for r in dev_rows(snap, .Agents, everything) { h.push_row(r) }
+    }
+    for r in link_rows(snap) { h.push_row(r) }
+    let tick = h.tick
+    h.rows.retain { _, t => t.seen_at == tick }
+}
+
+priv fn History.push_row(mut h: History, r: Row) {
+    let first = if r.id is .Link(_) { r.net_in + r.net_out } else { r.cpu ?? 0.0 }
+    let (mem, disk, tick) = ((r.mem ?? 0).to_f64(), r.disk ?? 0.0, h.tick)
+    let at = h.rows.ensure(r.id.clone(), Track {})
+    h.rows.with_value_mut(at) { t =>
+        t.push(first, mem, disk)
+        t.seen_at = tick
+    }
+}
+
+pub fn App.recent(app: App, row: Row) -> Vec<f64> {
+    let column: u64 = match app.tab { .Memory => 1, .Disk => 2, _ => 0 }
+    if row.id is .Pid(pid) {
+        let i = app.snap.find(pid) ?? return []
+        return app.snap.procs[i].track.column(column)
+    }
+    if app.history.rows.get_view(row.id) is .Some(t) { t.column(column) } else { [] }
+}

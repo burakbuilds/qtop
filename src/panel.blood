@@ -1,0 +1,266 @@
+/// Draws the details of the selected row, and the page about this machine.
+namespace qtop
+
+pub fn paint_panel(mut c: Canvas, app: App, area: Area) {
+    c.fill(area.x, area.y, area.w, area.h, ink(INK, PANEL))
+    let pad = if app.layout.wide { 3 } else { app.layout.margin }
+    let x = area.x + pad
+    let w = area.w - 2 * pad
+    if app.selected >= app.rows.len() { return }
+    let row = app.rows[app.selected]
+    let inset: u64 = if app.layout.big { 1 } else { 0 }
+    let top = area.y + inset
+    let bottom = area.y + area.h - inset
+
+    let (title, subtitle) = headings(app, row)
+    c.put_clipped(x, top, w, title, ink(INK, PANEL).bold())
+    c.put_clipped(x, top + 1, w, subtitle, ink(MUTED, PANEL))
+
+    let gap: u64 = if bottom - top >= 12 { 1 } else { 0 }
+    let buttons = app.buttons()
+    let actions_h: u64 = if app.confirm is .Some(confirm) { 2 + confirm.lines.len() + gap }
+        else if buttons.is_empty() { 0 }
+        else if buttons.len() > 1 && buttons.contains(.ShowAll) { 2 + gap }
+        else { 1 }
+    let actions_y = std.num.max(less(bottom, actions_h), top + 2)
+    let y = top + 2 + gap
+    let end = less(actions_y, gap)
+    let room = less(end, y)
+    let facts: Vec<(str, str)> = if app.confirm is .Some(_) { [] }
+        else if app.tab is .Ports { port_facts(app, row, room, less(w, 9)) }
+        else { row_facts(app, row, less(w, 9)) }
+    if !(app.tab is .Ports) && room >= facts.len() + 4 {
+        let chart_h = std.num.min(room - facts.len() - 2, 8)
+        paint_recent(mut c, app, row, Area { x, y, w, h: chart_h + 1 })
+        y += chart_h + 2
+    }
+    for (label, value) in facts {
+        if y >= end { break }
+        let _ = c.put(x, y, label, ink(MUTED, PANEL))
+        c.put_clipped(x + 9, y, less(w, 9), value, ink(INK, PANEL))
+        y += 1
+    }
+    if app.confirm is .Some(confirm) { paint_question(mut c, confirm, x, actions_y, w, gap) }
+    else { paint_buttons(mut c, app, row, buttons, Area { x, y: actions_y, w, h: 1 }, gap) }
+}
+
+priv fn headings(app: App, row: Row) -> (str, str) {
+    if row.id is .Link(_) { return (row.name.clone(), std.text.join(row.devices, ", ")) }
+    if row.system && row.pids.len() > 1 { return (row.name.clone(), "${row.pids.len()} processes that run your $DEVICE") }
+    let about = if row.pids.len() != 1 { "${row.pids.len()} processes" }
+        else if row.id is .Pid(pid) { "Process $pid" }
+        else { "1 process" }
+    if app.main_process(row) is .Some(i) {
+        let p = app.snap.procs[i]
+        if p.state is .Stopped { about.push(" · paused") }
+        else if p.start_secs > 0 { about.push(" · open for ${fmt_duration(less(app.snap.unix_secs, p.start_secs))}") }
+        if !p.is_mine { about.push(" · ${p.user}") }
+    }
+    (printable(row.name), about)
+}
+
+priv fn paint_recent(mut c: Canvas, app: App, row: Row, area: Area) {
+    let samples = app.recent(row)
+    let shown = samples.slice(less(samples.len(), area.w), samples.len())
+    let peak = highest(shown, 0.0)
+    let now = if shown.is_empty() { 0.0 } else { shown[shown.len() - 1] }
+    let busy = std.f64.max(peak, 10_240.0)
+    let label = "CPU"
+    let value = if app.measured(row.cpu) is .Some(v) { fmt_share(v) } else { "–" }
+    let top = fmt_share(peak)
+    let ceiling: f64 = if peak <= 10.0 { 10.0 } else if peak <= 25.0 { 25.0 } else if peak <= 50.0 { 50.0 } else { 100.0 }
+    if row.id is .Link(_) {
+        label = "Traffic"
+        value = fmt_speed(now)
+        top = fmt_speed(peak)
+        ceiling = busy
+    } else if app.tab is .Memory {
+        label = "Memory"
+        value = if row.mem is .Some(v) { fmt_size(v.to_f64()) } else { "–" }
+        top = fmt_size(peak)
+        ceiling = std.f64.min(peak * 1.25, app.snap.memory.total.to_f64())
+    } else if app.tab is .Disk {
+        label = "Disk"
+        value = if app.measured(row.disk) is .Some(v) { fmt_speed(v) } else { "–" }
+        top = fmt_speed(peak)
+        ceiling = busy
+    }
+    let fg = if app.needs_attention(row) { HOT } else { ACCENT }
+    let _ = c.put(area.x, area.y, label, ink(MUTED, PANEL))
+    let end = c.put(area.x + 9, area.y, value, ink(fg, PANEL).bold())
+    let secs = (shown.len() * app.interval_ms + 999) / 1000
+    let note = "peak $top · last ${if secs <= 99 { "${secs}s" } else { "${(secs + 59) / 60}m" }}"
+    if !shown.is_empty() && end + 2 + text_width(note) <= area.x + area.w {
+        c.put_right(area.x + area.w, area.y, note, ink(MUTED, PANEL))
+    }
+    chart(mut c, Area { x: area.x, y: area.y + 1, w: area.w, h: area.h - 1 }, shown, ceiling, fg, PANEL)
+}
+
+struct OpenPort { port: Port, name: str, is_local: bool }
+
+/// Who listens on each port of the row, and whether others can reach it.
+priv fn port_facts(app: App, row: Row, room: u64, w: u64) -> Vec<(str, str)> {
+    let found: Vec<OpenPort> = []
+    for i in app.members(row) {
+        let p = app.snap.procs[i]
+        for port in p.ports {
+            let is_local = port.addr.starts_with("127.") || port.addr == "::1"
+            if found.find_index({ f => f.port.port == port.port && f.port.proto == port.proto }) is .Some(at) {
+                found[at].is_local = found[at].is_local && is_local
+            } else {
+                found.push(OpenPort { port: port.clone(), name: process_name(p), is_local })
+            }
+        }
+    }
+    found.sort_by { a, b => then((a.port.proto is .Udp).cmp(b.port.proto is .Udp), a.port.port.cmp(b.port.port)) }
+    let out: Vec<(str, str)> = []
+    for f in found {
+        let about = " · ${if f.is_local { "only this $DEVICE" } else { "open to network" }}${if f.port.proto is .Udp { " · udp" } else { "" }}"
+        out.push(("${f.port.port}", "${truncate_ellipsis(f.name, std.num.max(less(w, text_width(about)), 6))}$about"))
+    }
+    if out.len() > room {
+        let left = out.len() - less(room, 1)
+        out.truncate(less(room, 1))
+        out.push(("", "and $left more"))
+    }
+    out
+}
+
+priv fn row_facts(app: App, row: Row, w: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if row.id is .Link(_) { return [("Down", fmt_speed(row.net_in)), ("Up", fmt_speed(row.net_out))] }
+    if row.id is .Dev(key) {
+        for g in app.snap.groups {
+            if g.key != key { continue }
+            if g.folder is .Some(dir) { out.push(("Project", short_home(app.home, printable(dir)))) }
+            if g.root is .Some(pid) { out.push(("Root PID", "$pid")) }
+        }
+    }
+    let hidden = if app.snap.meta.first { "–" } else { "needs sudo to see" }
+    if !(app.tab is .Cpu | .Ports) { out.push(("CPU", if app.measured(row.cpu) is .Some(v) { fmt_share(v) } else { hidden.clone() })) }
+    if !(app.tab is .Memory) { out.push(("Memory", if row.mem is .Some(v) { fmt_size(v.to_f64()) } else { hidden.clone() })) }
+    if !(app.tab is .Disk) {
+        out.push(("Disk", if app.measured(row.disk) is .Some(v) { if v < KB { "quiet" } else { fmt_speed(v) } } else { hidden }))
+    }
+    if !row.ports.is_empty() { out.push(("Ports", list_ports(row.ports, w))) }
+    if row.id is .Dev(_) {
+        out.push(("PIDs", truncate_ellipsis(std.text.join(["$pid" for pid in row.pids], ", "), w)))
+        return out
+    }
+    if row.system && row.pids.len() > 1 { return out }
+    let i = app.main_process(row) ?? return out
+    let p = app.snap.procs[i]
+    let folder = node_project(p) ?? bundle_folder(p.exe) ?? ""
+    if folder.is_empty() && app.detail is .Some(d) && d.pid == p.pid { folder = d.cwd.clone() ?? "" }
+    if !folder.is_empty() && folder != "/" { out.push(("Folder", short_home(app.home, folder))) }
+    let command = if p.cmdline.is_empty() { p.exe.clone() } else { p.cmdline.clone() }
+    if !command.is_empty() { out.push(("Command", short_home(app.home, command))) }
+    out
+}
+
+priv fn bundle_folder(exe: str) -> Option<str> {
+    let end = exe.find(".app/") ?? return .None
+    let bundle: str = exe[..end].clone()
+    let at = bundle.rfind("/") ?? return .None
+    .Some(bundle[..at].clone())
+}
+
+priv fn short_home(home: str, path: str) -> str { if home.len() > 1 { path.replace("$home/", "~/") } else { path.clone() } }
+
+priv fn paint_buttons(mut c: Canvas, app: App, row: Row, buttons: Vec<Button>, area: Area, gap: u64) {
+    let next = area.x
+    for i in 0..buttons.len() {
+        let focused = app.focus is .Some(at) && at == i
+        if !(buttons[i] is .ShowAll) {
+            next = draw_button(mut c, next, area.y, buttons[i].label(), focused, .Button(i)) + 2
+            continue
+        }
+        let y = if i == 0 { area.y } else { area.y + 1 + gap }
+        let style = if focused { ink(DARK, ACCENT).bold() } else { ink(INK, PANEL) }
+        let inset: u64 = if focused { 1 } else { 0 }
+        if focused { c.fill(area.x, y, area.w, 1, style) }
+        let label = if row.pids.len() == 1 { "Show process" } else { "Show all ${row.pids.len()} processes" }
+        c.put_clipped(area.x + inset, y, area.w - 3, label, style)
+        c.put_right(area.x + area.w - inset, y, "›", style)
+        c.on_click(area.x, y, area.w, 1, .Button(i))
+    }
+}
+
+priv fn paint_question(mut c: Canvas, confirm: Confirm, x: u64, top: u64, w: u64, gap: u64) {
+    c.put_clipped(x, top, w, confirm.title, ink(INK, PANEL).bold())
+    let y = top
+    for line in confirm.lines {
+        y += 1
+        c.put_clipped(x, y, w, line, ink(MUTED, PANEL))
+    }
+    y += 1 + gap
+    let end = draw_button(mut c, x, y, confirm.yes, confirm.accept, .Answer(true))
+    let _ = draw_button(mut c, end + 2, y, "Cancel", !confirm.accept, .Answer(false))
+}
+
+/// Draws the page about this machine and returns how far it could be scrolled.
+pub fn paint_system(mut c: Canvas, app: App, wanted: u64) -> u64 {
+    let snap = app.snap
+    let mem = snap.memory
+    let size = fmt_size(mem.used.to_f64())
+    let cores = snap.cpu.cores.clone()
+    let lines: Vec<(str, str)> = [
+        ("Name", snap.host.hostname.clone()),
+        ("System", "macOS ${snap.host.os_version}"),
+        ("Processor", "${snap.host.cpu_brand} · ${snap.host.logical_cores} cores"),
+        ("Running for", fmt_duration(snap.host.uptime_secs)),
+        ("Processes", "${snap.meta.total} · ${snap.meta.running} busy"),
+        ("", ""),
+        ("CPU", "${fmt_share(snap.cpu.total)} · apps ${fmt_share(snap.cpu.user)} · system ${fmt_share(snap.cpu.sys)}"),
+    ]
+    for g in snap.cpu.clusters { lines.push(("", "${g.count} ${g.name} cores · ${fmt_share(g.usage)}")) }
+    let cols = std.num.clamp(less(c.width(), 18) / 14, 1, 8)
+    let cores_at = lines.len()
+    let core_lines = (cores.len() + cols - 1) / cols
+    for _ in 0..core_lines { lines.push(("", "")) }
+    let load = snap.cpu.load
+    lines.push(("Load", "${fixed(load[0], 1)}  ${fixed(load[1], 1)}  ${fixed(load[2], 1)} over 1, 5 and 15 min"))
+    lines.push(("", ""))
+    lines.push(("Memory", "$size of ${fmt_size(mem.total.to_f64())} · ${fmt_size(less(mem.total, mem.used).to_f64())} free"))
+    lines.push(("", "${fmt_size(mem.cached.to_f64())} cached · ${fmt_size(mem.compressed.to_f64())} compressed"))
+    lines.push(("Swap", "${fmt_size(mem.swap_used.to_f64())} of ${fmt_size(mem.swap_total.to_f64())}"))
+    lines.push(("Pressure", mem.pressure.label()))
+    lines.push(("", ""))
+    lines.push(("Disk", "${fmt_speed(snap.disk.in_bps)} read · ${fmt_speed(snap.disk.out_bps)} written"))
+    lines.push(("Network", "↓ ${fmt_speed(snap.net.in_bps)} · ↑ ${fmt_speed(snap.net.out_bps)}"))
+    if snap.hardware.gpu is .Some(g) { lines.push(("Graphics", "${fmt_share(g.util)} · ${g.name}")) }
+    if snap.hardware.power is .Some(p) {
+        let parts: Vec<str> = []
+        for (name, watts) in [("total", p.total), ("CPU", p.cpu), ("graphics", p.gpu), ("neural", p.ane), ("memory", p.dram)] {
+            if watts is .Some(w) { parts.push("${fixed(w, 1)} W $name") }
+        }
+        if !parts.is_empty() { lines.push(("Power", std.text.join(parts, " · "))) }
+    }
+    if !(snap.hardware.thermal is .Unknown) { lines.push(("Heat", snap.hardware.thermal.label())) }
+    if snap.hardware.battery is .Some(b) {
+        lines.push(("Battery", "${fixed(b.pct, 0)}% · ${if b.is_charging { "charging" } else if b.on_ac { "plugged in" } else { "on battery" }}"))
+    }
+    lines.push(("qtop", "${fmt_share(snap.meta.self_cpu)} CPU · ${fmt_size(snap.meta.self_mem.to_f64())}"))
+
+    let margin = app.layout.margin
+    let top: u64 = if app.layout.big { 2 } else { 1 }
+    let visible = c.height() - 2 * top
+    let offset = std.num.min(wanted, less(lines.len(), visible))
+    let x = margin + 14
+    let w = c.width() - margin - x
+    for i in offset..std.num.min(offset + visible, lines.len()) {
+        let y = top + i - offset
+        let _ = c.put(margin, y, lines[i].0, ink(MUTED, BASE))
+        c.put_clipped(x, y, w, lines[i].1, ink(INK, BASE))
+        if i < cores_at || i >= cores_at + core_lines { continue }
+        let first = (i - cores_at) * cols
+        for n in first..std.num.min(first + cols, cores.len()) {
+            let at = x + (n - first) * 14
+            bar(mut c, at, y, 7, cores[n], if cores[n] >= 90.0 { HOT } else { ACCENT }, BASE, true)
+            c.put_right(at + 12, y, fmt_share(cores[n]), ink(MUTED, BASE))
+        }
+    }
+    let below = less(lines.len(), offset + visible)
+    if below > 0 && app.layout.big { c.put_right(c.width() - margin, top + visible, "↓ $below more", ink(MUTED, BASE)) }
+    offset
+}

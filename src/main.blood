@@ -1,0 +1,90 @@
+/// A simple system monitor for the terminal.
+namespace qtop
+
+priv fn emit(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("qtop: $text")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, Darwin, Kit } {
+        std.sys.Process.ignore_sigpipe()
+        try {
+            run(Cli.parse(std.os.args())?)?
+        } catch {
+            BadUsage { about } => {
+                let _ = complain("$about (try --help)")
+                2
+            }
+            UpdateFailed { about } => complain(about)
+            // A reader that stops early, such as `head`, is a normal way to finish.
+            std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 0 } else { complain("$kind") }
+        }
+    }
+}
+
+priv fn run(cli: Cli) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, Darwin, Kit } fails { std.sys.IoError, UpdateFailed } {
+    match cli.mode {
+        .Help => {
+            emit(HELP.trim())?
+            return 0
+        }
+        .Version => {
+            emit("qtop $VERSION")?
+            return 0
+        }
+        .Tui => return run_tui(cli)
+        .Update => {
+            update()?
+            return 0
+        }
+        _ => {}
+    }
+    let snap = Snapshot {}
+    let b = Backend.new(mut snap)
+    match cli.mode {
+        .Bench(samples) => {
+            b.sample(mut snap, false)
+            for i in 1..=samples {
+                std.sys.Clock.sleep(std.time.millis(cli.interval_ms.to_i64()))
+                b.sample(mut snap, false)
+                let m = snap.meta
+                emit("tick ${pad_start("$i", 2)} | sample ${pad_start(fixed(m.sample_us.to_f64() / 1000.0, 2), 6)}ms | ports_fresh=${pad_end("${m.ports_fresh}", 5)} | self_cpu ${pad_start(fixed(m.self_cpu, 2), 4)}% | self_mem ${pad_start(fmt_bytes(m.self_mem), 6)} | procs ${m.total}")?
+            }
+        }
+        .Inspect(pid) => {
+            b.sample(mut snap, false)
+            std.sys.Clock.sleep(std.time.millis(200))
+            b.sample(mut snap, false)
+            let i = snap.find(pid) ?? return complain("PID $pid not found")
+            let detail = b.inspect(snap, pid) ?? return complain("PID $pid not found")
+            emit(detail_text(snap.procs[i], detail))?
+        }
+        _ => {
+            let _ = b.hardware(snap.host.cpu_brand)
+            b.sample(mut snap, false)
+            std.sys.Clock.sleep(std.time.millis(350))
+            b.sample(mut snap, true)
+            snap.hardware = b.hardware(snap.host.cpu_brand)
+            let query = Query.parse(cli.filter)
+            let json = cli.mode is .Json
+            let limit = cli.top ?? (if json { std.u64.MAX } else { 20 })
+            if cli.view.is_dev() {
+                collect_groups(mut snap)
+                let rows = build_rows(snap, query, RowOptions { view: cli.view, sort: cli.sort })
+                emit(groups_text(snap, rows, cli.view, json, limit))?
+                return 0
+            }
+            snap.procs.retain { p => query.matches(p) }
+            let sort = cli.sort
+            snap.procs.sort_unstable_by { a, c => compare_procs(a, c, sort, true) }
+            emit(if json { to_json(snap, limit) } else { to_dump(snap, limit) })?
+        }
+    }
+    0
+}

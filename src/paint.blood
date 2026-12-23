@@ -1,0 +1,426 @@
+/// Draws the interactive view.
+namespace qtop
+
+pub fn paint(mut c: Canvas, mut app: App) {
+    c.clear()
+    if c.width() < 40 || c.height() < 9 {
+        let _ = c.put(0, 0, "qtop needs 40 × 9", ink(MUTED, BASE))
+        return
+    }
+    paint_tabs(mut c, app)
+    if app.system is .Some(offset) {
+        app.system = .Some(paint_system(mut c, app, offset))
+    } else {
+        if app.layout.summary is .Some(area) { paint_summary(mut c, app, area) }
+        if app.layout.list is .Some(area) { paint_list(mut c, app, area) }
+        if app.layout.panel is .Some(area) { paint_panel(mut c, app, area) }
+    }
+    paint_footer(mut c, app)
+    if app.help {
+        c.shade()
+        paint_help(mut c)
+    }
+    if app.palette is .Some(palette) {
+        c.shade()
+        paint_palette(mut c, palette)
+    }
+}
+
+/// A line that is `pct` percent full, in steps of half a cell.
+pub fn bar(mut c: Canvas, x: u64, y: u64, w: u64, pct: f64, fg: u8, bg: u8, track: bool) {
+    let halves = round(std.f64.clamp(pct, 0.0, 100.0) / 100.0 * (2 * w).to_f64()).to_u64()
+    for i in 0..w {
+        let left = less(halves, 2 * i)
+        if left == 0 && !track { break }
+        c.cell(x + i, y, if left == 1 { 0x2578 } else { 0x2501 }, ink(if left == 0 { TRACK } else { fg }, bg))
+    }
+}
+
+pub fn chart(mut c: Canvas, area: Area, samples: [f64], ceiling: f64, fg: u8, bg: u8) {
+    if area.h == 0 { return }
+    let bottom = area.y + area.h - 1
+    for i in 0..area.w { c.cell(area.x + i, bottom, 0x2581, ink(TRACK, bg)) }
+    for i in 0..std.num.min(area.w, samples.len()) {
+        let full = std.f64.clamp(samples[samples.len() - 1 - i] / std.f64.max(ceiling, 0.0000001), 0.0, 1.0)
+        let units = std.num.max(round(full * (8 * area.h).to_f64()).to_u64(), 1)
+        for j in 0..area.h {
+            let level = std.num.min(less(units, 8 * j), 8)
+            if level > 0 { c.cell(area.x + area.w - 1 - i, bottom - j, 0x2580 + level.to_u32(), ink(fg, bg)) }
+        }
+    }
+}
+
+pub fn draw_button(mut c: Canvas, x: u64, y: u64, label: str, focused: bool, hit: Hit) -> u64 {
+    let style = if focused { ink(DARK, ACCENT) } else { ink(INK, BUTTON) }
+    let end = c.put(x, y, "  $label  ", style.bold())
+    c.on_click(x, y, end - x, 1, hit)
+    end
+}
+
+/// The end of `text`, as much as fits in `width`.
+priv fn tail(text: str, width: u64) -> str {
+    let from: u64 = 0
+    while text_width(text[from..].clone()) > width { from += std.text.scalar_len(text.byte(from)) }
+    text[from..].clone()
+}
+
+priv fn paint_tabs(mut c: Canvas, app: App) {
+    let w = c.width()
+    let margin = app.layout.margin
+    let right = w - margin
+    let searching = app.editing || !app.filter.is_empty()
+    let x = margin
+    if !searching || w >= 74 {
+        let pad = if w >= 64 { "  " } else { " " }
+        for tab in TABS {
+            let style = if app.tab == tab && app.system is .None { ink(DARK, ACCENT).bold() } else { ink(MUTED, FIELD) }
+            let end = c.put(x, 0, "$pad${if w >= 64 { tab.label() } else { tab.short() }}$pad", style)
+            c.on_click(x, 0, end - x, 1, .Tab(tab))
+            x = end + 1
+        }
+    }
+    if searching {
+        if x > margin { x += 1 }
+        c.fill(x, 0, right - x, 1, ink(INK, FIELD))
+        c.on_click(x, 0, right - x, 1, .Key('/'))
+        let _ = c.put(x + 1, 0, "/", ink(ACCENT, FIELD).bold())
+        let fg = if app.query.error is .Some(_) { HOT } else { INK }
+        let end = c.put(x + 3, 0, tail(app.filter, right - x - 7), ink(fg, FIELD))
+        if app.editing { c.set_cursor(end, 0) }
+        c.put_right(right, 0, " × ", ink(MUTED, FIELD).bold())
+        c.on_click(right - 3, 0, 3, 1, .ClearFilter)
+        return
+    }
+    let label = if w >= 64 { "/ Search" } else { "/" }
+    let start = right - label.len()
+    let _ = c.put(start, 0, label, ink(MUTED, BASE))
+    c.on_click(start, 0, label.len(), 1, .Key('/'))
+    if app.frozen && start >= x + 9 {
+        c.put_right(start - 3, 0, "Paused", ink(HOT, BASE).bold())
+        c.on_click(start - 9, 0, 6, 1, .Key(' '))
+    }
+}
+
+struct Summary {
+    number: str
+    label: str
+    note: str = ""
+    /// Draw a bar when there is a limit, and recent activity when there is none.
+    pct: Option<f64> = .None
+    hot: bool = false
+}
+
+priv fn summarize(app: App) -> Summary {
+    let snap = app.snap
+    let rates = app.tab is .Cpu | .Disk | .Network
+    if rates && snap.meta.first { return Summary { number: "", label: "Measuring…" } }
+    match app.tab {
+        .Cpu => {
+            let used = std.f64.clamp(round(snap.cpu.total), 0.0, 100.0)
+            Summary {
+                number: fixed(used, 0), label: "% of your $DEVICE is busy", note: "${fixed(100.0 - used, 0)}% free", pct: .Some(used)
+                hot: used >= 80.0
+            }
+        }
+        .Memory => {
+            let mem = snap.memory
+            let note = "${fmt_size(mem.used.to_f64())} of ${fmt_size(mem.total.to_f64())}"
+            match mem.pressure {
+                .Normal => {}
+                .Warning => note.push(" · running low")
+                .Critical => note.push(" · almost out")
+            }
+            Summary {
+                number: fixed(mem.used_pct(), 0), label: "% of memory is in use", note, pct: .Some(mem.used_pct())
+                hot: !(mem.pressure is .Normal)
+            }
+        }
+        .Disk => {
+            let d = snap.disk
+            let (number, unit) = size_parts(d.in_bps + d.out_bps)
+            Summary { number, label: " $unit/s of disk activity", note: "${fmt_speed(d.in_bps)} read · ${fmt_speed(d.out_bps)} written" }
+        }
+        .Network => {
+            let n = snap.net
+            let (number, unit) = size_parts(n.in_bps + n.out_bps)
+            Summary { number, label: " $unit/s of network traffic", note: "↓ ${fmt_speed(n.in_bps)} · ↑ ${fmt_speed(n.out_bps)}" }
+        }
+        .Ports => {
+            let n = app.rows.len()
+            Summary {
+                number: "$n", label: if n == 1 { " app is open to connections" } else { " apps are open to connections" }
+                note: "Other programs can connect to them"
+            }
+        }
+    }
+}
+
+priv fn paint_summary(mut c: Canvas, app: App, area: Area) {
+    let info = summarize(app)
+    let fg = if info.hot { HOT } else { ACCENT }
+    if area.h < 3 {
+        let title = "${info.number}${info.label}"
+        c.put_clipped(area.x, area.y, area.w, title, ink(fg, BASE).bold())
+        let end = area.x + text_width(title) + 2
+        if info.pct is .Some(pct) && end + 8 <= area.x + area.w { bar(mut c, end, area.y, area.x + area.w - end, pct, fg, BASE, true) }
+        return
+    }
+    let x = paint_digits(mut c, area.x, area.y, info.number, fg)
+    let w = area.w - (x - area.x)
+    c.put_clipped(x, area.y, w, info.label, ink(INK, BASE).bold())
+    if info.pct is .Some(pct) {
+        bar(mut c, x, area.y + 1, w, pct, fg, BASE, true)
+        c.put_clipped(x, area.y + 2, w, info.note, ink(MUTED, BASE))
+        return
+    }
+    if app.tab is .Disk | .Network {
+        let samples = if app.tab is .Disk { app.history.disk.column(0) } else { app.history.net.column(0) }
+        chart(mut c, Area { x: x + 1, y: area.y + 1, w: w - 1, h: 1 }, samples, highest(samples, 1024.0), fg, BASE)
+    }
+    c.put_clipped(x + 1, area.y + 2, w - 1, info.note, ink(MUTED, BASE))
+}
+
+pub fn highest(samples: [f64], least: f64) -> f64 {
+    let most = least
+    for v in samples { most = std.f64.max(most, v) }
+    most
+}
+
+/// Five rows of pixels for each digit, each three bits wide, leftmost bit highest.
+priv const DIGITS: [[u8; 5]; 10] = [
+    [7, 5, 5, 5, 7], [6, 2, 2, 2, 7], [7, 1, 7, 4, 7], [7, 1, 7, 1, 7], [5, 5, 7, 1, 1], [7, 4, 7, 1, 7], [7, 4, 7, 5, 7],
+    [7, 1, 1, 1, 1], [7, 5, 7, 5, 7], [7, 5, 7, 1, 7],
+]
+
+priv fn paint_digits(mut c: Canvas, left: u64, y: u64, number: str, fg: u8) -> u64 {
+    let x = left
+    for char in number.chars() {
+        let is_digit = char >= '0' && char <= '9'
+        let cols: u64 = if is_digit { 3 } else { 1 }
+        let rows: [u8; 5] = if is_digit { DIGITS[char - '0'] } else { [0, 0, 0, 0, 1] }
+        for line in 0..3 {
+            for col in 0..cols {
+                let bit: u8 = 1 << (cols - 1 - col).to_u8()
+                let upper = rows[2 * line] & bit != 0
+                let lower = line < 2 && rows[2 * line + 1] & bit != 0
+                if !upper && !lower { continue }
+                c.cell(x + col, y + line, if upper && lower { 0x2588 } else if upper { 0x2580 } else { 0x2584 }, ink(fg, BASE))
+            }
+        }
+        x += cols + 1
+    }
+    x
+}
+
+priv const UNKNOWN: str = "–"
+
+priv fn size_or_unknown(bytes: Option<u64>) -> str { if bytes is .Some(v) { fmt_size(v.to_f64()) } else { UNKNOWN } }
+
+priv fn paint_list(mut c: Canvas, app: App, area: Area) {
+    let left = area.x + 1
+    let right = area.x + area.w - 1
+    let inner = right - left
+    let single = app.scope is .Some(_) || app.view is .Tree | .Flat
+    let network = app.tab is .Network
+    let (title, value_w, other): (str, u64, str) = match app.tab {
+        .Cpu => ("CPU", 6, "Memory")
+        .Memory => ("Memory", 9, "CPU")
+        .Disk => ("Disk", 11, "CPU")
+        .Network => ("Down", 12, "Up")
+        .Ports => ("Ports", inner / 2, "")
+    }
+    let second = if single && !network { "PID" } else { other }
+    let second_w: u64 = match app.tab { .Network => 12, .Ports => 0, _ => if area.w >= 58 { 10 } else { 0 } }
+    let value_right = right - second_w
+    let free = value_right - value_w - left
+    let name_w = free - 1
+    let bar_w: u64 = 0
+    if !(app.tab is .Network | .Ports) && free >= 30 {
+        name_w = if single { free * 3 / 5 } else { std.num.clamp(free / 2, 18, 30) }
+        bar_w = free - name_w - 2
+    }
+
+    let y = area.y
+    let by_name = app.sort is .Name
+    let by_value = !(app.sort is .Name | .Pid)
+    let lit = ink(INK, BASE).bold()
+    let plain = ink(MUTED, BASE)
+    if app.scope is .Some(scope) && !network {
+        c.put_clipped(left, y, name_w, "‹ ${printable(scope.1)}", ink(ACCENT, BASE).bold())
+        c.on_click(left, y, name_w, 1, .Key(terminal.KEY_ESCAPE))
+    } else {
+        let label = if network { "Connection" } else {
+            match app.view { .Apps => "App", .Projects => "Project", .Agents => "Agent session", _ => "Process" }
+        }
+        let _ = c.put(left, y, label, if by_name { lit } else { plain })
+        if !network { c.on_click(left, y, name_w, 1, .Sort(.Name)) }
+    }
+    c.put_right(value_right, y, title, if by_value { lit } else { plain })
+    if !network { c.on_click(value_right - value_w, y, value_w, 1, .Sort(app.tab.sort())) }
+    if second_w > 0 { c.put_right(right, y, second, plain) }
+
+    if app.rows.is_empty() {
+        let message = if app.query.error is .Some(_) { "Fix the search or press Esc to clear it" }
+            else if !app.filter.is_empty() { "Nothing matches ${app.filter}" }
+            else if app.tab is .Ports { "No app is open to connections" }
+            else if app.view is .Projects { "No active projects detected" }
+            else if app.view is .Agents { "No coding agents detected" }
+            else { "Nothing to show" }
+        c.put_clipped(left, y + 2, inner, message, plain)
+        return
+    }
+
+    let visible = area.h - 1
+    let busiest: f64 = MB
+    for r in app.rows { busiest = std.f64.max(busiest, r.disk ?? 0.0) }
+    for i in app.scroll..std.num.min(app.scroll + visible, app.rows.len()) {
+        let row = app.rows[i]
+        let y = area.y + 1 + i - app.scroll
+        let selected = i == app.selected
+        let bg = if !selected { BASE } else if app.focus is .None && app.confirm is .None { FOCUS } else { FIELD }
+        c.fill(area.x, y, area.w, 1, ink(INK, bg))
+        c.on_click(area.x, y, area.w, 1, .Row(i))
+        let hot = app.needs_attention(row)
+        let strong = Ink { fg: if hot { HOT } else { INK }, bg, bold: selected }
+        let quiet = ink(if selected { INK } else { MUTED }, bg)
+
+        if row.id is .Link(_) {
+            let end = c.put(left, y, truncate_ellipsis(row.name, name_w), strong)
+            if row.devices.len() == 1 && end + 1 + text_width(row.devices[0]) < left + name_w {
+                let _ = c.put(end + 1, y, row.devices[0], quiet)
+            }
+            c.put_right(value_right, y, fmt_speed(row.net_in), if row.net_in < KB { quiet } else { ink(INK, bg) })
+            c.put_right(right, y, fmt_speed(row.net_out), if row.net_out < KB { quiet } else { ink(INK, bg) })
+            continue
+        }
+
+        c.put_clipped(left, y, name_w, "${row.prefix}${printable(row.name)}", strong)
+        let (value, share) = reading(app, row, busiest, value_w)
+        if bar_w > 0 && share is .Some(pct) { bar(mut c, left + name_w + 1, y, bar_w, pct, if hot { HOT } else { ACCENT }, bg, false) }
+        let style = if app.tab is .Ports { ink(ACCENT, bg) }
+            else if hot { strong.bold() }
+            else if (share ?? 0.0) < 0.5 { quiet }
+            else { ink(INK, bg) }
+        c.put_right(value_right, y, truncate_ellipsis(value, value_w), style)
+        if second_w > 0 {
+            let text = if second == "PID" && row.pids.len() == 1 { "${row.pids[0]}" }
+                else if second == "Memory" { size_or_unknown(row.mem) }
+                else if app.measured(row.cpu) is .Some(pct) { fmt_share(pct) }
+                else { UNKNOWN }
+            c.put_right(right, y, text, quiet)
+        }
+    }
+    let below = less(app.rows.len(), app.scroll + visible)
+    if app.layout.big && below > 0 { c.put_right(right, area.y + area.h, "↓ $below more", plain) }
+}
+
+/// The value of the column that the tab is about, and how long to draw its bar.
+priv fn reading(app: App, row: Row, busiest: f64, value_w: u64) -> (str, Option<f64>) {
+    match app.tab {
+        .Memory => {
+            let mem = row.mem ?? return (UNKNOWN, .None)
+            (fmt_size(mem.to_f64()), .Some(mem.to_f64() / std.num.max(app.snap.memory.total, 1).to_f64() * 100.0))
+        }
+        .Disk => {
+            let rate = app.measured(row.disk) ?? return (UNKNOWN, .None)
+            (fmt_speed(rate), .Some(rate / busiest * 100.0))
+        }
+        .Ports => (list_ports(row.ports, value_w), .None)
+        _ => {
+            let share = app.measured(row.cpu) ?? return (UNKNOWN, .None)
+            (fmt_share(share), .Some(share))
+        }
+    }
+}
+
+priv fn footer_keys(app: App) -> Vec<(u32, str, str)> {
+    let quit: (u32, str, str) = ('q', "q", "Exit")
+    let help: (u32, str, str) = ('?', "?", "Help")
+    let choose = (terminal.KEY_DOWN, "↑↓", "Choose")
+    let switch = (terminal.KEY_RIGHT, "←→", "Switch tab")
+    let press = (terminal.KEY_ENTER, "enter", "Press")
+    let back = (terminal.KEY_ESCAPE, "esc", "Back")
+    if app.confirm is .Some(_) { return [(terminal.KEY_RIGHT, "←→", "Move"), press, (terminal.KEY_ESCAPE, "esc", "Cancel")] }
+    if app.editing { return [(terminal.KEY_ENTER, "enter", "Done"), (terminal.KEY_ESCAPE, "esc", "Clear")] }
+    if app.system is .Some(_) { return [(terminal.KEY_DOWN, "↑↓", "Scroll"), back] }
+    if app.focus is .Some(_) { return [(terminal.KEY_TAB, "←→", "Move"), press, back] }
+    if app.panel_open { return [back, quit] }
+    if app.tab is .Network { return [choose, switch, help, quit] }
+    if app.view.is_dev() && app.scope is .None {
+        return [(terminal.KEY_ENTER, "enter", "Open group"), ('P', "P", "Projects"), ('A', "A", "Agents"), ('v', "v", "View"), quit]
+    }
+    let open = (terminal.KEY_ENTER, "enter", "Open")
+    if app.scope is .Some(_) { return [(terminal.KEY_UP, "↑↓", "Choose"), open, back, (terminal.KEY_DELETE, "del", "Quit")] }
+    [choose, switch, open, (terminal.KEY_DELETE, "del", "Quit app"), help, quit]
+}
+
+priv fn paint_footer(mut c: Canvas, app: App) {
+    let y = c.height() - 1
+    let margin = app.layout.margin
+    let width = c.width() - 2 * margin
+    if app.toast is .Some(message) {
+        c.put_clipped(margin, y, width, message, ink(ACCENT, BASE).bold())
+        return
+    }
+    if app.query.error is .Some(error) {
+        c.put_clipped(margin, y, width, error, ink(HOT, BASE))
+        return
+    }
+    let x = margin
+    for (key, name, label) in footer_keys(app) {
+        let len = text_width(name) + 1 + text_width(label)
+        if x + len > margin + width { break }
+        c.on_click(x, y, len, 1, .Key(key))
+        let end = c.put(x, y, name, ink(INK, BASE).bold())
+        x = c.put(end + 1, y, label, ink(MUTED, BASE)) + 3
+    }
+}
+
+priv const HELP_LINES: [(str, str); 17] = [
+    ("↑ ↓", "Choose an app"), ("← →  1-5", "Switch tab"), ("enter", "Open the app, then press its buttons"), ("esc", "Go back"),
+    ("del", "Quit the app"), ("/", "Search by name, port:3000 or cpu>5"), ("space", "Pause updates"), ("", ""),
+    ("s  r", "Sort by name or PID, reverse the order"), ("v", "Cycle through all five views"),
+    ("P  A", "Projects / coding agent sessions"), ("K  p", "Force quit, pause or resume the app"),
+    ("c  y", "Copy the command or the PID"), ("m", "Details about this machine"), ("+  -", "Update faster or slower"),
+    (":", "Find a command"), ("q", "Exit"),
+]
+
+priv fn paint_help(mut c: Canvas) {
+    let (w, h) = (c.width(), c.height())
+    let box_w = std.num.min(56, w - 2)
+    let box_h = std.num.min(HELP_LINES.len() + 4, h)
+    let (x, y) = ((w - box_w) / 2, (h - box_h) / 2)
+    c.fill(x, y, box_w, box_h, ink(INK, FIELD))
+    c.on_click(0, 0, w, h, .Key(terminal.KEY_ESCAPE))
+    let _ = c.put(x + 3, y + 1, "Keyboard", ink(INK, FIELD).bold())
+    c.put_right(x + box_w - 3, y + 1, "esc Close", ink(MUTED, FIELD))
+    for i in 0..std.num.min(HELP_LINES.len(), less(box_h, 4)) {
+        let _ = c.put(x + 3, y + 3 + i, HELP_LINES[i].0, ink(ACCENT, FIELD).bold())
+        c.put_clipped(x + 14, y + 3 + i, box_w - 16, HELP_LINES[i].1, ink(INK, FIELD))
+    }
+}
+
+priv fn paint_palette(mut c: Canvas, p: Palette) {
+    let w = std.num.min(c.width() - 2, 56)
+    let h = std.num.min(c.height() - 2, COMMAND_COUNT + 4)
+    let x = (c.width() - w) / 2
+    let y = (c.height() - h) / 2
+    c.fill(x, y, w, h, ink(INK, FIELD))
+    let _ = c.put(x + 2, y + 1, ":", ink(ACCENT, FIELD).bold())
+    let end = c.put(x + 4, y + 1, tail(p.query, w - 16), ink(INK, FIELD).bold())
+    c.set_cursor(end, y + 1)
+    c.put_right(x + w - 2, y + 1, "esc Close", ink(MUTED, FIELD))
+    c.on_click(x + w - 11, y + 1, 9, 1, .Key(terminal.KEY_ESCAPE))
+    let found = p.matches()
+    let visible = h - 4
+    let start = less(p.index + 1, visible)
+    if found.is_empty() { let _ = c.put(x + 4, y + 3, "No such command", ink(MUTED, FIELD)) }
+    for i in start..std.num.min(start + visible, found.len()) {
+        let row = y + i - start + 3
+        let style = if i == p.index { ink(DARK, ACCENT).bold() } else { ink(INK, FIELD) }
+        c.fill(x, row, w, 1, style)
+        c.put_clipped(x + 4, row, w - 14, found[i].0, style)
+        c.put_right(x + w - 2, row, if found[i].1 == ' ' { "space" } else { std.text.from_scalar(found[i].1) }, style)
+        c.on_click(x, row, w, 1, .Command(i))
+    }
+}

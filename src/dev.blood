@@ -1,0 +1,195 @@
+/// Optional, local attribution for developer workloads. Never search arbitrary
+/// command arguments for a product name: prompts and filenames can mention it.
+namespace qtop
+
+priv fn executable(path: str) -> str {
+    let base = std.text.ascii_lower_str(basename(path))
+    if base.ends_with(".exe") { base[..base.len() - 4].clone() } else { base }
+}
+
+priv fn tool(p: Proc) -> str {
+    let exe = executable(p.exe)
+    if exe.is_empty() { executable(p.name) } else { exe }
+}
+
+priv const LAUNCHERS: [str; 3] = ["node", "nodejs", "bun"]
+priv const LAUNCHED: [(str, str); 5] = [
+    ("/@anthropic-ai/claude-code/cli.js", "claude"), ("/@openai/codex/bin/codex.js", "codex"),
+    ("/@google/gemini-cli/dist/index.js", "gemini"), ("/.bin/claude", "claude"), ("/.bin/codex", "codex"),
+]
+priv const AGENTS: [(str, str); 5] = [
+    ("claude", "Claude Code"), ("codex", "Codex"), ("gemini", "Gemini CLI"), ("opencode", "OpenCode"), ("aider", "Aider"),
+]
+
+/// The coding agent that this process is a session of.
+priv fn agent(p: Proc, exe: str) -> Option<str> {
+    let words = std.text.split_whitespace(p.cmdline)
+    let argv0 = words.get_cloned(0) ?? ""
+    let script = words.get_cloned(1) ?? ""
+    let target = ""
+    if one_of(exe, LAUNCHERS) {
+        for (suffix, name) in LAUNCHED { if target.is_empty() && script.ends_with(suffix) { target = name.clone() } }
+    } else if p.exe.contains("/.local/share/claude/versions/") && executable(argv0) == "claude" {
+        target = "claude"
+    } else {
+        target = exe.clone()
+    }
+    // Electron's desktop processes are not CLI sessions.
+    if p.exe.contains(".app/Contents/MacOS/") || (target == "codex" && script == "app-server") { return .None }
+    for (name, label) in AGENTS { if target == name { return .Some(label.clone()) } }
+    .None
+}
+
+priv const DEVELOPER_TOOLS: [str; 30] = [
+    "node", "nodejs", "bun", "deno", "npm", "npx", "pnpm", "yarn", "python", "python3", "uv", "uvicorn", "gunicorn", "ruby",
+    "rails", "cargo", "rustc", "go", "java", "gradle", "php", "swift", "swiftc", "dotnet", "vite", "next", "tsx", "zig",
+    "elixir", "mix",
+]
+
+priv fn is_developer(exe: str) -> bool {
+    if one_of(exe, DEVELOPER_TOOLS) { return true }
+    if !exe.starts_with("python3.") || exe.len() == 8 { return false }
+    for i in 8..exe.len() { if !std.text.is_ascii_digit(exe.byte(i)) { return false } }
+    true
+}
+
+priv const MARKERS: [str; 11] = [
+    ".git", "package.json", "pyproject.toml", "Cargo.toml", "go.mod", "deno.json", "Gemfile", "Package.swift", "pom.xml",
+    "composer.json", "build.gradle",
+]
+
+priv fn parent_of(path: str) -> str {
+    let at = path.rfind("/") ?? return ""
+    if at == 0 { "/" } else { path[..at].clone() }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { _ => false } }
+
+/// The folder of the project that `dir` is in. Never crawls a directory or reads a file.
+priv fn project_root(dir: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    if !dir.starts_with("/") || dir == "/" { return .None }
+    let base = dir.clone()
+    for _ in 0..12 {
+        if base == "/" || base.is_empty() || base == home { break }
+        for marker in MARKERS { if exists("$base/$marker") { return .Some(base) } }
+        base = parent_of(base)
+    }
+    if dir == home || dir == "/System" || dir.starts_with("/System/") || dir == "/usr" || dir.starts_with("/usr/") { return .None }
+    .Some(dir.clone())
+}
+
+/// Finds the projects and agent sessions among our own processes.
+pub fn collect_groups(mut snap: Snapshot) needs { Darwin, std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let roots: Map<str, Option<str>> = Map.new()
+    let folders: Map<u32, str> = Map.new()
+    let agents: Map<u32, str> = Map.new()
+    for p in snap.procs {
+        if !p.is_mine || p.restricted { continue }
+        let exe = tool(p)
+        let kind = agent(p, exe)
+        if kind is .None && !is_developer(exe) { continue }
+        if kind is .Some(name) { agents.insert(p.pid, name.clone()) }
+        let cwd = node_project(p) ?? working_directory(p.pid) ?? continue
+        if !roots.contains(cwd) {
+            // Resolve symlinks and macOS aliases before using a path as group identity.
+            let path = try { std.path.resolve(cwd)? } catch { _ => cwd.clone() }
+            roots.insert(cwd.clone(), project_root(path, home))
+        }
+        let found: Option<str> = roots.get(cwd) ?? .None
+        if found is .Some(root) { folders.insert(p.pid, root.clone()) }
+    }
+    snap.groups = discover(snap.procs, folders, agents)
+}
+
+struct Session { root: u32, name: str }
+
+/// `folders` and `agents` say which processes work in a project and which are an agent.
+priv fn discover(procs: Vec<Proc>, folders: Map<u32, str>, agents: Map<u32, str>) -> Vec<Group> {
+    let index: Map<u32, u64> = Map.new()
+    for i in 0..procs.len() { if procs[i].is_mine && !procs[i].restricted { index.insert(procs[i].pid, i) } }
+    let groups: Vec<Group> = []
+    let known: Map<str, u64> = Map.new()
+    for p in procs {
+        if !index.contains(p.pid) { continue }
+        let project: Option<str> = .None
+        let session: Option<Session> = .None
+        let id = p.pid
+        // A launcher and its native CLI child form one session. A different
+        // nested agent gets its own row. Each PID counts once per view.
+        for _ in 0..64 {
+            if project is .None { project = folders.get_cloned(id) }
+            if agents.get_cloned(id) is .Some(name) {
+                let joins = match session {
+                    .None => true
+                    .Some(s) => {
+                        let child = procs[index.get(s.root) ?? 0]
+                        let launcher = procs[index.get(id) ?? 0]
+                        s.name == name && child.ppid == id && one_of(tool(launcher), LAUNCHERS) && !one_of(tool(child), LAUNCHERS)
+                    }
+                }
+                if joins { session = .Some(Session { root: id, name }) }
+            }
+            let at = index.get(id) ?? break
+            let next = procs[at].ppid
+            if next == 0 || next == id { break }
+            id = next
+        }
+        if project is .Some(path) {
+            let key = "project:$path"
+            let at = known.get(key) ?? {
+                known.insert(key.clone(), groups.len())
+                groups.push(Group { key, name: basename(path), folder: .Some(path.clone()) })
+                groups.len() - 1
+            }
+            groups[at].pids.push(p.pid)
+        }
+        if session is .Some(s) {
+            let key = "agent:${s.root}:${procs[index.get(s.root) ?? 0].start_id}"
+            let at = known.get(key) ?? {
+                let folder = folders.get_cloned(s.root)
+                let suffix = if folder is .Some(path) { " · ${basename(path)}" } else { "" }
+                known.insert(key.clone(), groups.len())
+                groups.push(Group { key, name: "${s.name} #${s.root}$suffix", folder, root: .Some(s.root) })
+                groups.len() - 1
+            }
+            groups[at].pids.push(p.pid)
+        }
+    }
+    let names: Map<str, u64> = Map.new()
+    for g in groups { if g.root is .None { names.insert(g.name.clone(), (names.get(g.name) ?? 0) + 1) } }
+    for g in mut groups {
+        g.pids.sort()
+        // Tell folders of the same name apart by their whole path.
+        if g.root is .None && (names.get(g.name) ?? 0) > 1 && g.folder is .Some(path) { g.name = path.clone() }
+    }
+    groups
+}
+
+pub fn dev_rows(snap: Snapshot, view: View, query: Query) -> Vec<Row> {
+    let index: Map<u32, u64> = Map.new()
+    for i in 0..snap.procs.len() { index.insert(snap.procs[i].pid, i) }
+    let rows: Vec<Row> = []
+    for g in snap.groups {
+        if g.root.is_some() != (view is .Agents) { continue }
+        let cpu: f64 = 0.0
+        let mem: u64 = 0
+        let disk: f64 = 0.0
+        let ports: Vec<Port> = []
+        let shown = false
+        for pid in g.pids {
+            let p = snap.procs[index.get(pid) ?? continue]
+            shown = shown || query.matches_group(p, g.name)
+            cpu += p.cpu
+            mem += p.mem
+            disk += p.disk()
+            sum_ports(mut ports, p.ports)
+        }
+        if !shown { continue }
+        sort_ports(mut ports)
+        rows.push(Row {
+            id: .Dev(g.key.clone()), name: g.name.clone(), pids: g.pids.clone(), cpu: .Some(cpu), mem: .Some(mem), disk: .Some(disk), ports,
+        })
+    }
+    rows
+}
