@@ -22,6 +22,7 @@ jobs:
           sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+      - run: blood pkg fetch
       - run: blood build --release -o dist/qtop
       - run: python3 tests/snapshots.py
       - run: tar czf qtop-macos-arm64.tar.gz -C dist qtop -C .. README.md LICENSE

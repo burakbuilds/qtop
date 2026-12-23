@@ -21,6 +21,7 @@ With [Blood](https://github.com/anomalyco/blood) 0.0.19 and Xcode you can build 
 ```sh
 git clone https://github.com/burakbuilds/qtop
 cd qtop
+blood pkg fetch
 blood build --release -o dist/qtop
 ```
 
